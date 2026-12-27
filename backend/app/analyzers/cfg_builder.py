@@ -5,6 +5,7 @@ from typing import Dict, Any, List, Optional, Set, Tuple, Literal
 
 from app.analyzers.exception_types import ExceptionComposition, ExceptionTypes
 from app.analyzers.generator_delegation import DelegationResolver, UNKNOWN
+from app.analyzers.comprehension_cfg import build_comprehension_cfg
 
 _ASSERTION_ANCESTORS = tuple(
     base for base in AssertionError.__mro__ if issubclass(base, BaseException)
@@ -197,6 +198,7 @@ class ControlFlowGraph:
         self.reachable_edges: int = 0
         self.unreachable_basic_blocks: int = 0
         self.decision_points: Dict[str, int] = {}
+        self.comprehension_cfgs: List[Dict[str, Any]] = []
         self.limitations: List[str] = []
 
     def to_dict(self) -> Dict[str, Any]:
@@ -220,6 +222,7 @@ class ControlFlowGraph:
             "decision_points": self.decision_points,
             "nodes": [node.to_dict() for node in self.nodes.values()],
             "edges": [edge.to_dict() for edge in self.edges],
+            "comprehension_cfgs": self.comprehension_cfgs,
             "limitations": self.limitations,
         }
 
@@ -1234,6 +1237,9 @@ class CFGBuilder:
         for node in nodes:
 
             if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                self.cfg.comprehension_cfgs.append(
+                    build_comprehension_cfg(node, comp_index=len(self.cfg.comprehension_cfgs))
+                )
                 self._add_limitation("Comprehension loops and filters are summarized at basic-block level")
                 self._record_decision("comprehension_for", len(node.generators))
                 for gen in node.generators:
