@@ -857,7 +857,14 @@ class ProjectAnalyzer:
                 if (m_name, fid) in fn_time_costs:
                     all_time_classes.append(fn_time_costs[(m_name, fid)])
                     all_space_classes.append(fn_space_costs[(m_name, fid)])
-            if not mod.analysis.function_analyses:
+            # Module-scope execution is independent of function costs. When a
+            # module has both top-level work and function definitions, the
+            # known module complexity is the module-scope result and must still
+            # enter the project aggregate.
+            if (
+                not mod.analysis.function_analyses
+                or mod.analysis.analysis_scope == "module"
+            ):
                 all_time_classes.append(ComplexityClass.from_big_o(mod.analysis.known_time_complexity or "O(1)"))
                 all_space_classes.append(ComplexityClass.from_big_o(mod.analysis.known_space_complexity or "O(1)"))
 

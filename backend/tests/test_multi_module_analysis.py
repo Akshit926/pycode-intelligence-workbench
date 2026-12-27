@@ -376,3 +376,77 @@ def test_incomplete_module_analysis_propagates_partial_status_and_limitations():
     assert res.analysis_status in ("PARTIAL", "UNSUPPORTED")
     assert res.confidence != "HIGH"
     assert any("[helpers]" in lim for lim in res.limitations)
+
+
+def _project(files, entrypoint="main.py"):
+    return ProjectAnalyzeRequest(
+        title="Module scope totals",
+        entrypoint=entrypoint,
+        files=[ProjectFileInput(path=path, code=code) for path, code in files],
+    )
+
+
+def test_module_only_loop_is_counted_in_project_totals():
+    res = ProjectAnalyzer().analyze_project(
+        _project([("main.py", "for _ in range(n):\n    pass\n")])
+    )
+    assert res.success is True
+    assert "O(n)" in res.time_complexity
+
+
+def test_function_only_module_keeps_function_cost():
+    res = ProjectAnalyzer().analyze_project(
+        _project([("main.py", "def helper():\n    return 1\n")])
+    )
+    assert res.success is True
+    assert "O(1)" in res.time_complexity
+
+
+def test_module_loop_is_kept_when_helper_function_exists():
+    loop_only = ProjectAnalyzer().analyze_project(
+        _project([("main.py", "for _ in range(n):\n    pass\n")])
+    )
+    with_helper = ProjectAnalyzer().analyze_project(
+        _project(
+            [
+                (
+                    "main.py",
+                    "for _ in range(n):\n    pass\n\ndef helper():\n    return 1\n",
+                )
+            ]
+        )
+    )
+    assert "O(n)" in loop_only.time_complexity
+    assert "O(n)" in with_helper.time_complexity
+    main_mod = next(mod for mod in with_helper.modules if mod.path == "main.py")
+    assert main_mod.analysis.analysis_scope == "module"
+    assert main_mod.analysis.function_analyses
+
+
+def test_module_call_and_function_costs_are_both_considered():
+    res = ProjectAnalyzer().analyze_project(
+        _project(
+            [
+                (
+                    "main.py",
+                    "def scan(items):\n    for item in items:\n        pass\n\nscan(n)\n",
+                )
+            ]
+        )
+    )
+    assert res.success is True
+    assert "O(n)" in res.time_complexity
+
+
+def test_entrypoint_aggregation_ignores_other_modules_module_scope():
+    res = ProjectAnalyzer().analyze_project(
+        _project(
+            [
+                ("main.py", "def helper():\n    return 1\n"),
+                ("other.py", "for _ in range(n):\n    pass\n\ndef other():\n    return 2\n"),
+            ],
+            entrypoint="main.py",
+        )
+    )
+    assert "O(1)" in res.time_complexity
+    assert "O(n)" not in res.time_complexity
