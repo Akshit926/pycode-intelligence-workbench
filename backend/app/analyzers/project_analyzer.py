@@ -10,6 +10,8 @@ from app.analyzers.complexity_analyzer import ComplexityAnalyzer
 from app.analyzers.complexity_classes import ComplexityClass
 from app.analyzers.function_index import FunctionIndex
 from app.analyzers.provenance import collect_analysis_provenance
+from app.core.config import settings
+from app.core.python_version import format_target_python_version, validate_target_python_version
 from app.schemas.analysis import AnalyzeResponse, SyntaxErrorInfo
 from app.schemas.multi_module import (
     MAX_PROJECT_AST_NODES,
@@ -503,9 +505,46 @@ class ProjectAnalyzer:
         total_ast_nodes = 0
         local_modules: Dict[str, _ModuleRecord] = {}
 
+        effective_target_version = (
+            request.target_python_version
+            if request.target_python_version is not None
+            else settings.DEFAULT_TARGET_PYTHON_VERSION
+        )
+        if effective_target_version is not None:
+            try:
+                parsed_target = validate_target_python_version(effective_target_version)
+                effective_target_version = (
+                    format_target_python_version(parsed_target)
+                    if parsed_target is not None
+                    else None
+                )
+            except ValueError as e:
+                return ProjectAnalyzeResponse(
+                    success=False,
+                    title=request.title or "Untitled Project",
+                    file_count=len(request.files),
+                    total_bytes=total_bytes,
+                    total_ast_nodes=0,
+                    time_complexity="N/A",
+                    space_complexity="N/A",
+                    confidence="LOW",
+                    analysis_status="UNSUPPORTED",
+                    limitations=[f"Unsupported target Python syntax version: {e}"],
+                    provenance=collect_analysis_provenance(),
+                    error=SyntaxErrorInfo(
+                        line=1,
+                        column=1,
+                        message=str(e),
+                        snippet=None,
+                    ),
+                )
+
         # 1. Parse every file safely with bounded AST node count
         for f in request.files:
-            tree, syntax_error = self.parser.parse_code(f.code)
+            tree, syntax_error = self.parser.parse_code(
+                f.code,
+                target_python_version=effective_target_version,
+            )
             if syntax_error is not None or tree is None:
                 return ProjectAnalyzeResponse(
                     success=False,
@@ -518,7 +557,9 @@ class ProjectAnalyzer:
                     confidence="LOW",
                     analysis_status="UNSUPPORTED",
                     limitations=[f"Failed to parse '{f.path}': {syntax_error.message if syntax_error else 'Unknown error'}"],
-                    provenance=collect_analysis_provenance(),
+                    provenance=collect_analysis_provenance(
+                        target_python_syntax_version=effective_target_version
+                    ),
                     error=syntax_error,
                 )
 
@@ -538,7 +579,9 @@ class ProjectAnalyzer:
                     limitations=[
                         f"Total project AST node count ({total_ast_nodes}) exceeded limit ({MAX_PROJECT_AST_NODES})."
                     ],
-                    provenance=collect_analysis_provenance(),
+                    provenance=collect_analysis_provenance(
+                        target_python_syntax_version=effective_target_version
+                    ),
                     error=SyntaxErrorInfo(
                         line=1,
                         column=1,
@@ -550,7 +593,9 @@ class ProjectAnalyzer:
             index = FunctionIndex.from_ast(tree)
             call_graph = CallGraph(index)
             analysis = self.complexity_analyzer.analyze(tree)
-            analysis.provenance = collect_analysis_provenance()
+            analysis.provenance = collect_analysis_provenance(
+                target_python_syntax_version=effective_target_version
+            )
 
             local_modules[mod_name] = _ModuleRecord(
                 path=f.path,
@@ -594,7 +639,9 @@ class ProjectAnalyzer:
                         limitations=[
                             f"Cross-module graph edge count exceeded limit ({MAX_PROJECT_GRAPH_EDGES})."
                         ],
-                        provenance=collect_analysis_provenance(),
+                        provenance=collect_analysis_provenance(
+                            target_python_syntax_version=effective_target_version
+                        ),
                     )
                 edge = self._resolve_call_site(mod, site, local_modules)
                 if edge is None:
@@ -863,5 +910,7 @@ class ProjectAnalyzer:
             unresolved_calls=unresolved_calls,
             modules=module_summaries,
             limitations=limitations,
-            provenance=collect_analysis_provenance(),
+            provenance=collect_analysis_provenance(
+                target_python_syntax_version=effective_target_version
+            ),
         )
