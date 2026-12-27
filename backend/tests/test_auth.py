@@ -10,6 +10,7 @@ import pytest
 import jwt
 from fastapi.testclient import TestClient
 
+from app.core import auth as auth_module
 from app.core.auth import (
     AuthConfig,
     AuthConfigurationError,
@@ -190,6 +191,37 @@ def test_same_subject_with_different_issuers_resolves_to_distinct_users():
         assert user_one.id != user_two.id
     finally:
         first.close()
+
+
+def test_email_uniqueness_race_creates_identity_without_email(monkeypatch):
+    """A second identity that loses the email race still gets an account."""
+
+    email = "race@example.com"
+    monkeypatch.setattr(auth_module, "_available_email", lambda db, value: value)
+
+    first = SessionLocal()
+    second = SessionLocal()
+    try:
+        winner = get_or_create_user(
+            first,
+            issuer="https://issuer-a.example",
+            subject="subject-a",
+            email=email,
+        )
+        loser = get_or_create_user(
+            second,
+            issuer="https://issuer-b.example",
+            subject="subject-b",
+            email=email,
+        )
+        assert winner.id != loser.id
+        assert winner.email == email
+        assert loser.email is None
+        assert loser.issuer == "https://issuer-b.example"
+        assert loser.subject == "subject-b"
+    finally:
+        first.close()
+        second.close()
 
 
 def test_email_is_not_an_identity_key(client: TestClient, oidc_config):
