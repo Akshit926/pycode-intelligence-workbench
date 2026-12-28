@@ -230,7 +230,7 @@ Tarjan's algorithm produces SCCs in reverse topological order (callees before ca
 
 ## 5. Loop Complexity Analysis
 
-`LoopAnalyzer` in `backend/app/analyzers/loop_analyzer.py` classifies individual `for` and `while` loop structures into asymptotic complexity classes.
+`LoopAnalyzer` in `backend/app/analyzers/loop_analyzer.py` classifies individual `for`, `async for` and `while` loop structures into asymptotic complexity classes.
 
 ```
 Loop Structure
@@ -272,6 +272,32 @@ If the loop calls a nested helper that rebinds a condition variable through `non
 ### 5.2 Break Statement Handling
 
 `LoopAnalyzer` inspects loop bodies for `ast.Break` statements and sets `has_break = True`. A `break` inside a nested function, lambda or class body belongs to that scope and is ignored. However, because static analysis evaluates worst-case asymptotic bounds, the presence of a `break` does not alter the worst-case asymptotic classification.
+
+### 5.3 Finite async iteration
+
+For a direct call to a unique, visible, undecorated local async generator, the analyzer checks the entire body. It accepts a sequence of unconditional literal or bare yields, or one simple loop with one yield per item. The loop can iterate over a list or tuple of scalar literals or an unshadowed built-in `range` with fixed integer arguments and a nonzero step. A single positional literal argument can supply the sequence or the stop in `range(stop)`. One additional local generator may forward a proven source using `async for` and literal arguments.
+
+```python
+async def source(stop):
+    for x in range(stop):
+        yield x
+
+async def consume():
+    async for item in source(3):
+        pass
+```
+
+Here the consumer has a fixed count of three. In `POST /api/analyze`, each `async_for` entry in `loops` or its nested `children` includes `bound_provenance` and `bound_limitations` alongside the following fields.
+
+| `bound_status` | `iteration_bound` | Interpretation |
+|---|---|---|
+| `exact` | Integer, including zero | Items available on normal exhaustion of a fresh source. |
+| `bounded` | Integer upper bound | An item truth filter (`if x: yield x`) or a possible consumer exit (`break`, `return`, `raise`) can reduce the count. |
+| `unresolved` | `null` | No finite proof. The iteration cost stays `Unknown` and the consumer stays `PARTIAL`. |
+
+Counts apply per entry into a loop, assuming normal execution and stable bindings. They do not predict latency, cancellation, exceptions or external monkey-patching. Fixed counts contribute an $O(1)$ multiplier. An unresolved nested stream or an unknown body operation can still make total time unknown. A dynamic argument to `range`, an arbitrary async iterable, a queue, a network stream or a custom iterator supplies no proof. Single-clause eager async list, set and dict comprehensions use the same source checks for cost composition. Their output size can be smaller than the iteration count.
+
+Source and verification for #201 are in `backend/app/analyzers/{generator_delegation,call_graph,loop_analyzer,cost_composer,cost_evidence,operation_analyzer,complexity_analyzer}.py` and `backend/tests/test_async_iteration_bounds.py`, developed against base `12a67818b8365374747d08b651140c66c6e22954`.
 
 ---
 
@@ -494,7 +520,7 @@ execute user code or constructors to establish a receiver.
    | `"async_function"` | directly awaited (`await f(...)`) | $O(1)$ coroutine creation plus argument cost |
    | `"async_generator"` | advanced: the iterable of `async for`, an eager async list/set/dict comprehension, or the argument of `anext` | $O(1)$ object creation plus argument cost |
 
-   A generator expression (sync or async) is lazy and does not consume its iterable. When an async generator is consumed through `async for` or an async comprehension, the stream cardinality cannot be proven statically, so the consumer keeps the `Unknown` bound and `PARTIAL` status described in §9. A single `next()`/`anext()` advancement is charged with the full body cost as a conservative upper bound. Regression tests: `test_async_generator_deferred_execution.py`.
+   A generator expression (sync or async) is lazy and does not consume its iterable. Full async consumption uses the finite-source rules in §5.3. Lazy async generator expressions retain the existing unresolved cardinality diagnostic without charging the source generator body at creation. A single `next()`/`anext()` advancement is charged with the full body cost as a conservative upper bound. Regression tests: `test_async_generator_deferred_execution.py`.
 
 
 5. **Generator delegation (`yield from`)**: Direct, unambiguous local generator calls compose the delegate's full iteration cost, not merely the cost of creating its iterator. Nested delegation composes transitively; callers that only create a generator still pay eager argument evaluation and object creation. Fixed built-in iterable literals and empty built-in constructors have constant advancement cost; a proven built-in `range` with one unchanged integer-size parameter and fixed endpoints/stride has a linear upper bound under that integer-input assumption. Operand evaluation is counted separately. Dynamic iterators, generator factories, shadowed or rebound targets, recursive delegation without an exhaustion bound, and unsupported argument forms remain unresolved; full consumers inherit unresolved delegation costs.
