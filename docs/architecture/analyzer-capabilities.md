@@ -541,6 +541,32 @@ The analyzer distinguishes between **Confidence in the derived bound** and **Com
    - `class_body`: Class body definitions. The public scope type is canonically `class_body` (matching `PublicScopeType` in `backend/app/schemas/metrics.py` and `backend/app/analyzers/scope_discovery.py`), distinguishing class definition suites from functions, methods, and modules.
 2. **Deterministic Preorder Invariant**: Scopes are indexed strictly by their occurrence in the AST:
    - Downstream metrics engines (CFG, Halstead, Structural) preserve this exact canonical sequence.
+
+### Statement-Level Implicit Exception Sources (table v1.2)
+
+For statements evaluated inside an enclosing `try`, `finally` or `with`, the CFG builder records conservative exceptional edges that start at the basic block evaluating the statement (issue #199). The versioned table in `backend/app/analyzers/implicit_exceptions.py` defines the modeled operations. Built-in exception classes from the table are assigned only when the receiver, operands, and index/slice bounds are proven to use built-in semantics (literal values, displays, or unshadowed built-in constructors). Otherwise the source stays an unknown candidate so custom properties, descriptors, and dunder overrides can still raise types outside the table:
+
+| Operation | Conservative exception classes when built-in semantics are proven |
+|---|---|
+| Subscription `a[i]` (load/store/delete) | `IndexError`, `KeyError`, `TypeError` |
+| Slicing `a[i:j]` | `TypeError` (slice store/delete: candidate) |
+| Attribute access `a.b` (load/store/delete) | `AttributeError` |
+| Arithmetic, unary and ordering comparisons | `TypeError`, `ZeroDivisionError`, `OverflowError`, `ValueError` (shifts: `TypeError`, `ValueError`) |
+| Membership tests `in` / `not in` | candidate (unknown) |
+| Calls (dynamic calls and unproven built-in calls) | candidate (unknown) |
+| `for` iteration and comprehension/generator-expression iterables | `TypeError` |
+| Iterable unpacking | `TypeError`, `ValueError` |
+| `with` / `async with` context entry | candidate (unknown) |
+| `await` | candidate (unknown) |
+
+Operations are omitted only when literal syntax proves they cannot fail (for example `1 + 2`, `[1, 2][0]`, `len([1])`, `for i in range(3)`, or unpacking a same-length display). Built-in names bound anywhere in the module are not trusted. An unproven receiver such as `data.attr`, `left + right`, `data[0]`, or `for item in data` remains a candidate with unknown type.
+
+Generator expressions are iterable but not sized: `len(item for item in data)` is a `TypeError` candidate, and creating a generator expression evaluates only its outermost iterable. When a generator expression is consumed (`for`, `list`, `sum`, `any`, `all`, and similar built-ins), the analyzer inspects the element expression, filters, and nested generator iterables. A generator expression that is only stored, returned, or passed to an unknown call is reported as deferred/unmodeled and keeps an unknown exception candidate so later consumption cannot disappear from the CFG.
+
+Routing reuses explicit-raise dispatch: a handler that catches every possible class stops propagation (labelled `matched`); a handler that catches only some possible classes, an unresolved handler, `except*`, or an unknown-type candidate keeps later handlers and the unhandled path reachable (labelled `candidate`). Edges pass through active `finally` and `with` cleanup contexts inside-out. Context-manager entry edges do not pass through that same `with`'s cleanup, because `__exit__` is not called when `__enter__` fails. Unknown calls and dynamic protocols stay candidates and are never given a fabricated exception type.
+
+Limitations: a `try` whose body has modeled sources reports a versioned "conservative candidates" limitation; a body with unmodeled operations (`import`, `match` patterns, decorator application, async iteration/comprehensions/context managers, deferred generator-expression execution, exception injection at `yield`) keeps the coarse try-entry candidate dispatch and reports which operations were not modeled. Statement bodies that provably cannot raise keep their handlers unreachable. Implicit exceptions raised outside any `try`/`finally`/`with` are not drawn, since they simply leave the scope. Regression tests: `test_cfg_implicit_exceptions.py`.
+
    - UI views (e.g. `ScopeMetricsTable.tsx`) rely on this ordering for predictable user navigation.
 
 ---
@@ -560,6 +586,14 @@ In addition to algorithmic asymptotic analysis, the workbench integrates a compr
 | **Project Summary** | `backend/app/analyzers/project_summary.py` | Project-wide aggregation, procedural averages, and diagnostic segregation. |
 
 **Exception-group CFG semantics.** `try`/`except*` blocks use explicit `except_group_match` dispatch, `except_group_residual` blocks, and an `except_group_continuation` block after the handlers. Static `ExceptionGroup`/`BaseExceptionGroup` literals are split by the compatible handler types in clause order; matched subgroups dispatch to their handlers, unmatched subgroups propagate to the residual path (through outer handlers or `finally` cleanup, otherwise to exit), and successful handlers continue after all clauses. Exceptions raised inside an `except*` handler are captured into a deferred final outcome that combines with unmatched residual subgroups after all sibling clauses run, then propagates to outer handlers or exit. Handler types that name an exception-group wrapper class are invalid for `except*`, are not treated as subgroup matches, and mark the CFG `PARTIAL` with a limitation. Nested groups are matched recursively. Unknown raised exceptions, unresolved group members, and unresolved handler types keep conservative candidate edges to every handler plus a candidate residual path, and mark the CFG `PARTIAL` with a limitation. Ordinary `try`/`except` dispatch is unchanged. No user exception class is constructed or executed.
+
+**Generator suspension CFG semantics.** Each modeled `yield` adds a `yield_suspension` block with `yield_suspend` and `yield_resume` edges. The rules below were verified against `backend/app/analyzers/cfg_builder.py` at commit `a3a442f` with `backend/tests/test_cfg_generators.py`.
+
+- **Conditional expressions.** In return, expression, assignment, `assert` test and `if` test positions, the condition is evaluated first and a `yield` in a result branch suspends only on that branch's path. Nested conditional expressions follow the same rule.
+- **`while` tests.** A test containing `yield` gets its own entry block. Loop back edges and `continue` return to that block, so every iteration suspends and resumes before the test is decided.
+- **Still `PARTIAL`.** A `yield` that a Boolean operator may skip; a chained comparison or Boolean operator that contains a `yield` in a `while` test; a yielding conditional-expression branch in an `assert` message, a later chained-comparison operand, or a position that is not split into branches (such as a `for` iterable or an f-string). `yield from` keeps its delegation limitation (§8).
+
+No submitted code is executed. Injected `send`, `throw` and `close` are not modeled.
 
 ### 11.2 Execution Paths and Runtime Integration
 
@@ -731,7 +765,7 @@ Every technical claim in this document is verified against the upstream regressi
 | **Class-Definition Execution** | `function_index.py`, `call_graph.py`, `loop_analyzer.py`, `cost_composer.py` | `test_class_body_module_execution.py` | Class attribute initializers, bases, keywords, decorators and nested classes composed into the enclosing scope (`test_class_attribute_initializer_is_a_module_call_site`); method bodies stay deferred (`test_method_body_is_not_charged_as_class_body_execution`); metaclass/decorator/`__init_subclass__` disclosure (`test_custom_metaclass_is_disclosed`). |
 | **Cost Composition** | `cost_composer.py` | `test_interprocedural.py` | Linear helper in linear loop (`test_helper_called_n_times_quadratic`), sequential helpers (`test_two_sequential_helpers`). |
 | **Scope Discovery** | `scope_discovery.py` | `test_scope_discovery.py` | Canonical ordering (`test_exactly_one_module_scope`), AST immutability (`test_ast_not_mutated_by_discovery`). |
-| **CFG & Cyclomatic** | `cfg_builder.py` | `test_cfg_builder.py`, `test_cfg_control_flow.py`, `test_cfg_cyclomatic.py` | Basic blocks (`test_straight_line_statements`), control flow branching (`test_if_else_branching`), decision points (`test_boolean_and_short_circuit_sub_blocks`). |
+| **CFG & Cyclomatic** | `cfg_builder.py` | `test_cfg_builder.py`, `test_cfg_control_flow.py`, `test_cfg_cyclomatic.py`, `test_cfg_generators.py` | Basic blocks (`test_straight_line_statements`), control flow branching (`test_if_else_branching`), decision points (`test_boolean_and_short_circuit_sub_blocks`), generator suspension paths (`test_yield_in_while_condition_is_on_the_repeated_test_path`). |
 | **Structural Metrics** | `structural_analyzer.py` | `test_structural_metrics.py` | Node distribution (`test_case_01_empty_module`), control nesting (`test_try_except_finally_nesting`), iterative traversal (`test_iterative_deeply_nested_traversal`). |
 | **Halstead Metrics** | `halstead_analyzer.py` | `test_halstead_metrics.py` | Tripartite coverage (`test_case_01_full_ordinary_function`), token normalization (`test_operand_type_segregation`). |
 | **Unified Pipeline** | `metrics_pipeline.py` | `test_metrics_pipeline_integration.py` | End-to-end integration with `ComplexityAnalyzer` and `AnalyzeResponse`. |
