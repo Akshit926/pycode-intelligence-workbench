@@ -145,7 +145,26 @@ describe("HistoryDrawer filters and pagination", () => {
     expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
   });
 
-  it("deduplicates overlapping items across paginated responses", async () => {
+  it("deduplicates overlapping items across paginated responses by result id", async () => {
+    mockedGetHistory
+      .mockResolvedValueOnce({
+        items: [{ ...ITEMS[0] }],
+        next_cursor: "cursor-page-2",
+      })
+      .mockResolvedValueOnce({
+        items: [{ ...ITEMS[0] }, { ...ITEMS[1] }],
+        next_cursor: null,
+      });
+
+    await renderDrawer();
+
+    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    await screen.findByText("Binary Search");
+
+    expect(screen.getAllByRole("button", { name: /Restore analysis/ })).toHaveLength(2);
+  });
+
+  it("preserves distinct history result IDs that share the same submission_id", async () => {
     mockedGetHistory
       .mockResolvedValueOnce({
         items: [{ ...ITEMS[0] }],
@@ -153,12 +172,11 @@ describe("HistoryDrawer filters and pagination", () => {
       })
       .mockResolvedValueOnce({
         items: [
-          { ...ITEMS[0] },
           {
-            ...ITEMS[1],
-            id: "result-2-copy",
-            submission_id: ITEMS[0].submission_id,
-            title: "Duplicate Submission",
+            ...ITEMS[0],
+            id: "result-1-rerun",
+            title: "Pair Finder (Second Result)",
+            created_at: "2026-12-08T10:30:00Z",
           },
           { ...ITEMS[1] },
         ],
@@ -170,8 +188,10 @@ describe("HistoryDrawer filters and pagination", () => {
     fireEvent.click(screen.getByRole("button", { name: "Load more" }));
     await screen.findByText("Binary Search");
 
-    expect(screen.getAllByRole("button", { name: /Restore analysis/ })).toHaveLength(2);
-    expect(screen.queryByText("Duplicate Submission")).toBeNull();
+    expect(screen.getByText("Pair Finder")).toBeTruthy();
+    expect(screen.getByText("Pair Finder (Second Result)")).toBeTruthy();
+    expect(screen.getByText("Binary Search")).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: /Restore analysis/ })).toHaveLength(3);
   });
 
   it("keeps loaded items on load-more error and allows retrying", async () => {

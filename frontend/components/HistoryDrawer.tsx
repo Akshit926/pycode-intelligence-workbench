@@ -29,15 +29,13 @@ interface HistoryDrawerProps {
 
 function mergeHistoryPages(current: HistoryItem[], incoming: HistoryItem[]): HistoryItem[] {
   const seenIds = new Set(current.map((item) => item.id));
-  const seenSubmissionIds = new Set(current.map((item) => item.submission_id));
   const appended: HistoryItem[] = [];
 
   for (const item of incoming) {
-    if (seenIds.has(item.id) || seenSubmissionIds.has(item.submission_id)) {
+    if (seenIds.has(item.id)) {
       continue;
     }
     seenIds.add(item.id);
-    seenSubmissionIds.add(item.submission_id);
     appended.push(item);
   }
 
