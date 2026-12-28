@@ -1,7 +1,7 @@
 import ast
 import weakref
 from functools import partial
-from typing import Callable, FrozenSet, Iterator, List, Dict, Any, Tuple, Set, Optional
+from typing import Collection, Callable, FrozenSet, Iterator, List, Dict, Any, Tuple, Set, Optional
 
 from app.analyzers.function_index import (
     IMMEDIATE_KEY_CALLBACK_FUNCTIONS,
@@ -12,6 +12,7 @@ from app.analyzers.function_index import (
     iter_execution_nodes,
     iter_scope_nodes,
 )
+from app.analyzers.generator_delegation import fixed_range_count
 
 Walker = Callable[..., Iterator[ast.AST]]
 
@@ -61,15 +62,8 @@ def _constant_iter_size(node: ast.AST, shadowed_names: Set[str]) -> Optional[int
         args = [_constant_int_value(arg) for arg in node.args]
         if len(node.keywords) != 0 or any(arg is None for arg in args):
             return None
-        if len(args) == 1:
-            return max(0, len(range(args[0])))
-        if len(args) == 2:
-            return max(0, len(range(args[0], args[1])))
-        if len(args) == 3:
-            step = args[2]
-            if step == 0:
-                return None
-            return max(0, len(range(args[0], args[1], step)))
+        if 1 <= len(args) <= 3 and (len(args) < 3 or args[2] != 0):
+            return fixed_range_count(*args)
     return None
 
 
@@ -1549,7 +1543,11 @@ class OperationAnalyzer:
 
         return shadowed_names
 
-    def analyze(self, tree: ast.AST, eager_annotations: Optional[bool] = None, module_tree: Optional[ast.Module] = None, container_calls: Optional[Dict[int, str]] = None) -> OperationReport:
+    def analyze(
+        self, tree: ast.AST, eager_annotations: Optional[bool] = None,
+        module_tree: Optional[ast.Module] = None, container_calls: Optional[Dict[int, str]] = None,
+        fixed_async_sources: Collection[ast.expr] = (),
+    ) -> OperationReport:
         """Report for one lexical execution scope.
 
         ``tree`` is a module (its top-level code) or a function (its own
@@ -1568,7 +1566,8 @@ class OperationAnalyzer:
         walk = partial(iter_execution_nodes, scope=kind, eager_annotations=eager_annotations)
         shadowed_names = self.get_shadowed_names(body, tree=tree, module_tree=module_tree)
         comp_shadows = self.get_comprehension_shadows(body, tree=tree)
-        self._inspect_allocations(body, report, walk, shadowed_names=shadowed_names, comp_shadows=comp_shadows)
+        self._inspect_allocations(body, report, walk, shadowed_names=shadowed_names,
+                                  comp_shadows=comp_shadows, fixed_async_sources=fixed_async_sources)
         self._inspect_calls_and_operations(body, report, walk, tree, module_tree, shadowed_names=shadowed_names, comp_shadows=comp_shadows, container_calls=container_calls)
         self._record_deferred_callbacks(body, report, kind, eager_annotations)
         return report
@@ -1670,6 +1669,7 @@ class OperationAnalyzer:
         walk: Walker = iter_execution_nodes,
         shadowed_names: Optional[Set[str]] = None,
         comp_shadows: Optional[Dict[int, Set[str]]] = None,
+        fixed_async_sources: Collection[ast.expr] = (),
     ):
         """Detects data structure creations like [0]*n, [[0]*n for _ in range(n)] and set/dict comprehensions."""
         shadowed = shadowed_names or set()
@@ -1702,7 +1702,8 @@ class OperationAnalyzer:
                 # collection for the cap to apply; a single
                 # input-dependent generator keeps the matrix.
                 all_generators_constant = all(
-                    _is_constant_sized_iter(gen.iter, shadowed | comp_shadow_map.get(id(gen.iter), set()))
+                    gen.iter in fixed_async_sources
+                    or _is_constant_sized_iter(gen.iter, shadowed | comp_shadow_map.get(id(gen.iter), set()))
                     for gen in node.generators
                 )
                 is_matrix = has_dynamic_inner and not all_generators_constant

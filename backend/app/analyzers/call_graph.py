@@ -16,9 +16,16 @@ from app.analyzers.property_resolution import (
     unresolved_reason_code,
 )
 
-from app.analyzers.generator_delegation import Delegation, DelegationResolver
+from app.analyzers.generator_delegation import AsyncBound, Delegation, DelegationResolver
 
 from app.analyzers.container_receivers import BUILTIN_CONTAINER_METHODS, ContainerReceivers, Receiver
+
+
+def _in_async_loop(loops: List[ast.AST]) -> bool:
+    return any(
+        isinstance(loop, ast.AsyncFor) or (isinstance(loop, ast.comprehension) and loop.is_async)
+        for loop in loops
+    )
 
 
 class CallSite:
@@ -70,6 +77,7 @@ class CallSite:
         self.is_builtin = is_builtin
         self.container_receiver = container_receiver
         self.is_in_async_loop = is_in_async_loop
+        self.enclosing_loops: Tuple[ast.AST, ...] = ()
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -121,6 +129,7 @@ class CallGraph:
         self.index = function_index
         self.container_receivers = ContainerReceivers(function_index)
         self.delegation_resolver = DelegationResolver(function_index)
+        self.async_bounds: Dict[ast.expr, AsyncBound] = {}
         self.call_sites: List[CallSite] = []
         self.adj_list: Dict[str, Set[str]] = {fid: set() for fid in self.index.functions}
         self.reverse_adj_list: Dict[str, Set[str]] = {fid: set() for fid in self.index.functions}
@@ -196,7 +205,15 @@ class CallGraph:
                 for stmt in node.orelse:
                     self.visit(stmt)
 
+            def _record_async_bound(self, source: ast.expr):
+                if class_depth[0] or shadowed_now():
+                    return
+                bound = self.outer.delegation_resolver.async_bound(caller_id, source)
+                if bound is not None:
+                    self.outer.async_bounds[source] = bound
+
             def visit_AsyncFor(self, node: ast.AsyncFor):
+                self._record_async_bound(node.iter)
                 self.visit(node.iter)
                 loop_stack.append(node)
                 self.visit(node.target)  # assigned on every iteration
@@ -216,6 +233,10 @@ class CallGraph:
                     self.visit(stmt)
 
             def _visit_comprehension_construct(self, generators: List[ast.comprehension], inner_nodes: List[ast.AST]):
+                # A lazy generator expression does not advance its source here.
+                if (len(generators) == 1 and generators[0].is_async
+                        and not isinstance(parent_stack[-1], ast.GeneratorExp)):
+                    self._record_async_bound(generators[0].iter)
                 pushed = 0
                 targets: Set[str] = set()
                 shadow_frames.append(targets)
@@ -419,6 +440,9 @@ class CallGraph:
                     is_builtin=False,
                     property_access=kind,
                 )
+                if _in_async_loop(loop_stack):
+                    site.is_in_async_loop = True
+                    site.enclosing_loops = tuple(loop_stack)
                 self.outer.call_sites.append(site)
                 self.outer.unresolved_calls.append(site)
                 self.outer.index.functions[caller_id].call_sites.append(site)
@@ -439,6 +463,9 @@ class CallGraph:
                     is_resolved=True,
                     property_access=kind,
                 )
+                if _in_async_loop(loop_stack):
+                    site.is_in_async_loop = True
+                    site.enclosing_loops = tuple(loop_stack)
                 self.outer.call_sites.append(site)
                 self.outer.adj_list.setdefault(caller_id, set()).add(accessor.func_id)
                 self.outer.reverse_adj_list.setdefault(accessor.func_id, set()).add(caller_id)
@@ -463,9 +490,11 @@ class CallGraph:
                     arg_classifications=operand.arg_classifications if operand else [],
                     is_resolved=False, is_builtin=known,
                     unresolved_reason="builtin:yield_from" if known else "unresolved_yield_from",
-                    is_in_async_loop=any(isinstance(loop, ast.AsyncFor) for loop in loop_stack),
+                    is_in_async_loop=_in_async_loop(loop_stack),
                     delegation=profile,
                 )
+                if site.is_in_async_loop:
+                    site.enclosing_loops = tuple(loop_stack)
                 self.outer.call_sites.append(site)
                 self.outer.index.functions[caller_id].call_sites.append(site)
                 if not known:
@@ -559,11 +588,7 @@ class CallGraph:
                 effective_loop_stack = loop_stack[:-1] if is_in_iter_header else loop_stack
                 is_in_loop = len(effective_loop_stack) > 0
                 loop_depth = len(effective_loop_stack)
-                is_in_async_loop = any(
-                    isinstance(l, ast.AsyncFor)
-                    or (isinstance(l, ast.comprehension) and getattr(l, "is_async", 0) == 1)
-                    for l in effective_loop_stack
-                )
+                is_in_async_loop = _in_async_loop(effective_loop_stack)
                 enclosing_loop_id = (
                     f"loop@{getattr(effective_loop_stack[-1], 'lineno', node.lineno)}"
                     if effective_loop_stack
@@ -689,6 +714,9 @@ class CallGraph:
                     if not is_builtin:
                         self.outer.unresolved_calls.append(site)
                     self.outer.index.functions[caller_id].call_sites.append(site)
+
+                if is_in_async_loop:
+                    site.enclosing_loops = tuple(effective_loop_stack)
 
                 if is_super_call:
                     # Visit call arguments only so the inner `super()` expression
