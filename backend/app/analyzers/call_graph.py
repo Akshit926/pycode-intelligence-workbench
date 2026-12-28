@@ -129,7 +129,7 @@ class CallGraph:
         # __init_subclass__) whose cost is not modelled, per executing scope:
         # {"caller_id", "line", "class_name", "reason"}.
         self.dynamic_class_definitions: List[Dict[str, Any]] = []
-        # Resolves non-call attribute accesses to the property accessor they run.
+        # Resolves attribute accesses to the user code they run.
         self.property_resolver = PropertyResolver(self.index)
         self.sccs: List[List[str]] = []
         self.recursion_components: List[RecursionComponent] = []
@@ -360,52 +360,40 @@ class CallGraph:
                     self.visit(node.value)
 
             def visit_Attribute(self, node: ast.Attribute):
-                # A non-call attribute read, assignment or deletion may run a
-                # property getter, setter or deleter.
+                # An attribute read, assignment or deletion may run a property
+                # accessor. A read may also run ``__get__`` or ``__getattr__``.
                 is_call_func = len(parent_stack) >= 2 and isinstance(parent_stack[-2], ast.Call) and parent_stack[-2].func is node
-                if not is_call_func:
-                    self._record_property_access(node)
+                self._record_property_access(node, is_call_func=is_call_func)
                 if not is_call_func and self.outer.index.is_canonical_builtin_super_receiver(caller_id, node.value):
                     # Canonical `super()` has no arguments; skipping generic_visit avoids
                     # emitting a spurious `unresolved_external:super` site on `super().prop`.
                     return
                 self.generic_visit(node)
 
-            def _record_property_access(self, node: ast.Attribute, as_read: bool = False):
+            def _record_property_access(
+                self, node: ast.Attribute, as_read: bool = False, is_call_func: bool = False
+            ):
                 resolver = self.outer.property_resolver
                 access = resolver.resolve(caller_id, node, shadowed_now(), as_read=as_read)
                 if not (access.is_resolved or access.is_unresolved):
+                    return
+                kind = resolver.access_kind(node, as_read=as_read)
+                accessor = access.accessor
+                if is_call_func:
+                    # In ``obj.name()`` the call of a property's result has its
+                    # own site; only the lookup hooks add an edge here.
+                    if accessor is not None and accessor.name in ("__get__", "__getattr__"):
+                        self._record_accessor(node, accessor, kind)
+                    return
+                if accessor is not None:
+                    self._record_accessor(node, accessor, kind)
                     return
                 is_in_loop = len(loop_stack) > 0
                 loop_depth = len(loop_stack)
                 enclosing_loop_id = (
                     f"loop@{getattr(loop_stack[-1], 'lineno', node.lineno)}" if loop_stack else None
                 )
-                kind = resolver.access_kind(node, as_read=as_read)
-                if access.accessor is not None:
-                    accessor = access.accessor
-                    site = CallSite(
-                        caller_id=caller_id,
-                        callee_id=accessor.func_id,
-                        callee_name=accessor.name,
-                        lineno=node.lineno,
-                        col_offset=node.col_offset,
-                        is_in_loop=is_in_loop,
-                        loop_depth=loop_depth,
-                        enclosing_loop_id=enclosing_loop_id,
-                        arg_descriptions=[],
-                        arg_classifications=[],
-                        is_resolved=True,
-                        call_node=None,
-                        is_builtin=False,
-                        property_access=kind,
-                    )
-                    self.outer.call_sites.append(site)
-                    self.outer.adj_list.setdefault(caller_id, set()).add(accessor.func_id)
-                    self.outer.reverse_adj_list.setdefault(accessor.func_id, set()).add(caller_id)
-                    self.outer.index.functions[caller_id].call_sites.append(site)
-                    return
-                # A property of this name exists but the receiver or member is not
+                # User code may run but the receiver or member is not
                 # established: one unresolved site, never one edge per candidate.
                 # The dotted name keeps it from matching a built-in by name.
                 try:
@@ -433,6 +421,27 @@ class CallGraph:
                 )
                 self.outer.call_sites.append(site)
                 self.outer.unresolved_calls.append(site)
+                self.outer.index.functions[caller_id].call_sites.append(site)
+
+            def _record_accessor(self, node: ast.expr, accessor: FunctionInfo, kind: str = "getter"):
+                """A resolved edge to the function an attribute access runs."""
+                site = CallSite(
+                    caller_id=caller_id,
+                    callee_id=accessor.func_id,
+                    callee_name=accessor.name,
+                    lineno=node.lineno,
+                    col_offset=node.col_offset,
+                    is_in_loop=bool(loop_stack),
+                    loop_depth=len(loop_stack),
+                    enclosing_loop_id=(
+                        f"loop@{getattr(loop_stack[-1], 'lineno', node.lineno)}" if loop_stack else None
+                    ),
+                    is_resolved=True,
+                    property_access=kind,
+                )
+                self.outer.call_sites.append(site)
+                self.outer.adj_list.setdefault(caller_id, set()).add(accessor.func_id)
+                self.outer.reverse_adj_list.setdefault(accessor.func_id, set()).add(caller_id)
                 self.outer.index.functions[caller_id].call_sites.append(site)
 
             def visit_YieldFrom(self, node: ast.YieldFrom):
@@ -512,6 +521,22 @@ class CallGraph:
             def visit_Call(self, node: ast.Call):
                 immediate_lambdas.update(id(lam) for lam in _immediately_invoked_lambdas(node))
                 callee_info, unresolved_reason = self.outer.index.resolve_call(caller_id, node)
+                lookups = self.outer.property_resolver
+                # ``getattr(obj, "name")(...)`` calls the proven method.
+                lookup = lookups.literal_getattr(caller_id, node.func, shadowed_now())
+                if lookup is not None:
+                    target = lookups.resolve_getattr_method(caller_id, *lookup, shadowed_now())
+                    if target is not None:
+                        callee_info, unresolved_reason = target, None
+                # ``getattr(obj, "name")`` itself is constant work once it is
+                # proven what the lookup runs.
+                lookup = lookups.literal_getattr(caller_id, node, shadowed_now())
+                if lookup is not None:
+                    access = lookups.resolve_getattr(caller_id, *lookup, shadowed_now())
+                    if access is not None:
+                        unresolved_reason = "builtin:getattr"
+                        if access.accessor is not None:
+                            self._record_accessor(node, access.accessor)
                 callee_name = self.outer._extract_callee_name(node.func)
                 delegation = None
                 if len(parent_stack) >= 2 and isinstance(parent_stack[-2], ast.YieldFrom):
