@@ -81,7 +81,7 @@ Example structure (illustrative values):
 
 ### Frontend pagination usage
 
-`frontend/lib/api.ts` exposes `getHistory(filters, cursor, limit = 20): Promise<HistoryPage>`, sending `limit`, any non-empty filters, and `cursor` when present. `frontend/components/HistoryDrawer.tsx` renders an incremental **Load more** control whenever `next_cursor` is non-null, tracks a loading-more state (`Loading...`, disabled button, single-flight guard), deduplicates incoming items by both `id` and `submission_id` to prevent duplicate entries, and discards stale in-flight page responses if filters are changed or history is refreshed.
+`frontend/lib/api.ts` exposes `getHistory(filters, cursor, limit = 20): Promise<HistoryPage>`, sending `limit`, any non-empty filters, and `cursor` when present. `frontend/components/HistoryDrawer.tsx` renders an incremental **Load more** control whenever `next_cursor` is non-null, tracks a loading-more state (`Loading...`, disabled button, single-flight guard), deduplicates incoming items by result `id` only (preserving distinct results that share a `submission_id`), and discards stale in-flight page responses if filters are changed or history is refreshed.
 
 
 
