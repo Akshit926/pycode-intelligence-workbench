@@ -1687,7 +1687,7 @@ class CFGBuilder:
             if resolved is None:
                 return None
             caught.append(resolved[0][0])
-        if caught and all(any(issubclass(c, excluded) for excluded in excluded_exception_types) for c in caught):
+        if caught and all(isinstance(c, type) and issubclass(c, excluded_exception_types) for c in caught):
             return False
         return None
 

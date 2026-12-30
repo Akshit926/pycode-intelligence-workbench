@@ -917,3 +917,18 @@ async def subject(data):
         pass
 """)
     assert cfg.entry_id in cfg.nodes
+
+
+def test_async_iteration_with_a_handler_for_a_source_defined_exception():
+    cfg = build("""
+class MyError(Exception):
+    pass
+
+async def subject(stream):
+    try:
+        async for item in stream:
+            seen = 1
+    except MyError:
+        handled = 1
+""")
+    assert "except MyError" in handler_targets(cfg)
