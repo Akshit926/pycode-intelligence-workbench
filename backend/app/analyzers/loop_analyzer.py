@@ -321,6 +321,21 @@ class LoopAnalyzer:
             has_break=has_break,
         )
 
+    def iteration_info(self, iterable: ast.expr, outer_vars: List[str]) -> LoopInfo:
+        """Bound of one implicit pass over ``iterable``, such as a comprehension clause.
+
+        Applies the ``for``-loop rules using the names of the scope most
+        recently passed to :meth:`analyze`.
+        """
+        symbol, big_o, reasoning, iterable_str, dependent, degree = self._inspect_for_iterable(
+            iterable, outer_vars
+        )
+        return LoopInfo(
+            loop_id="", loop_type="for", lineno=getattr(iterable, "lineno", 0),
+            iterable_str=iterable_str, bound_symbol=symbol, complexity_class=big_o,
+            reasoning=reasoning, is_dependent_on_outer=dependent, dependent_degree=degree,
+        )
+
     def _inspect_for_iterable(
         self, iter_node: ast.AST, outer_vars: List[str]
     ) -> Tuple[str, str, str, str, bool, float]:

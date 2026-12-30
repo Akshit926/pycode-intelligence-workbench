@@ -511,6 +511,7 @@ execute user code or constructors to establish a receiver.
 2. **Helper Invocations in Loops**: When a helper with complexity $O(k)$ is invoked inside a loop running $n$ times:
    $$\text{Cost} = n \times O(k)$$
    *(e.g. an $O(n)$ helper called inside an $O(n)$ loop results in $O(n^2)$).*
+   **Comprehensions in Loops**: A list, set or dict comprehension inside an explicit loop is charged what the equivalent nested `for` loops would be: the product of its own clauses and of every loop or enclosing comprehension clause that repeats it. An $O(n)$ comprehension in an $O(n)$ loop costs $O(n^2)$ time. Peak space is not multiplied, because rebuilding a temporary collection does not keep earlier ones alive. A clause of unproven size keeps the $O(n)$ model. Direct accumulation (`rows.append([... for ...])`) is not yet reflected in peak space. Regression tests: `test_comprehension_loop_cost.py`.
 3. **Unresolved External Calls**: When a function invokes an unresolvable external function or unknown dynamic method without a cost model, the cost composer records an `UnresolvedCostItem` and downgrades completeness.
 4. **Deferred Callee Bodies**: Calling a generator, coroutine or async-generator function does not run its body. `CostComposer._resolve_call_site_cost()` charges only the eagerly evaluated call arguments until the body is driven:
 

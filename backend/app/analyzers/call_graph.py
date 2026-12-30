@@ -130,6 +130,9 @@ class CallGraph:
         self.container_receivers = ContainerReceivers(function_index)
         self.delegation_resolver = DelegationResolver(function_index)
         self.async_bounds: Dict[ast.expr, AsyncBound] = {}
+        # Loops and comprehension clauses that repeat each eagerly evaluated
+        # list/set/dict comprehension, outermost first.
+        self.comprehension_loops: Dict[ast.expr, Tuple[ast.AST, ...]] = {}
         self.call_sites: List[CallSite] = []
         self.adj_list: Dict[str, Set[str]] = {fid: set() for fid in self.index.functions}
         self.reverse_adj_list: Dict[str, Set[str]] = {fid: set() for fid in self.index.functions}
@@ -267,12 +270,15 @@ class CallGraph:
                     self.visit(node.generators[0].iter)
 
             def visit_ListComp(self, node: ast.ListComp):
+                self.outer.comprehension_loops[node] = tuple(loop_stack)
                 self._visit_comprehension_construct(node.generators, [node.elt])
 
             def visit_SetComp(self, node: ast.SetComp):
+                self.outer.comprehension_loops[node] = tuple(loop_stack)
                 self._visit_comprehension_construct(node.generators, [node.elt])
 
             def visit_DictComp(self, node: ast.DictComp):
+                self.outer.comprehension_loops[node] = tuple(loop_stack)
                 self._visit_comprehension_construct(node.generators, [node.key, node.value])
 
             # Decorator expressions and default argument expressions evaluate at definition time in the enclosing scope
