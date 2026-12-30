@@ -593,6 +593,27 @@ Routing reuses explicit-raise dispatch: a handler that catches every possible cl
 
 Limitations: a `try` whose body has modeled sources reports a versioned "conservative candidates" limitation; a body with unmodeled operations (`import`, `match` patterns, decorator application, async iteration/comprehensions/context managers, deferred generator-expression execution, exception injection at `yield`) keeps the coarse try-entry candidate dispatch and reports which operations were not modeled. Statement bodies that provably cannot raise keep their handlers unreachable. Implicit exceptions raised outside any `try`/`finally`/`with` are not drawn, since they simply leave the scope. Regression tests: `test_cfg_implicit_exceptions.py`.
 
+### Exception Suppression by Source-Defined Context Managers
+
+A `with` block swallows an exception exactly when the manager's `__exit__` returns a true value (`__aexit__` for `async with`). For classes defined in the analyzed source, `backend/app/analyzers/context_managers.py` establishes that value from syntax alone (issue #321). No manager is instantiated and no method is executed.
+
+| Requirement | Proven | Left unresolved |
+|---|---|---|
+| Receiver | `with Guard():`, or a name bound only to `Guard()` calls in the same scope | parameters (annotated or not), `self`, factories, conflicting or `nonlocal` bindings, `as (a, b)` targets |
+| Class | one unconditional class whose bases are all source classes (C3 order) | imported or computed bases, unknown class decorators, custom metaclasses, `__new__` |
+| Methods | plain `def __enter__`/`__exit__`, or `async def __aenter__`/`__aexit__`, accepting the protocol's arguments | decorated, generator, reassigned, redefined or missing methods; a plain `def __aexit__` |
+| Mutation | none found | writes to the method, `__class__` or `__bases__`; `setattr`; the method named in a string (`mock.patch.object`); the class passed to a call; `globals()`/`exec` writes |
+| Return value | every `return`, and falling off the end, has one truth value built from a constant, `not` of a constant, or no value | names, calls, comparisons, `and`/`or`, or paths that disagree |
+
+Routing:
+
+- **Suppressing**: the exception runs the cleanup and continues after the `with` statement. The edge is labelled `suppressed by Guard.__exit__ (line N)`.
+- **Propagating**: the exception runs the cleanup and leaves the block. The cleanup edge is labelled `not suppressed by Guard.__exit__ (line N)`.
+- **Exit method that may itself raise** (its body has an operation from the implicit-exception table, `raise` or `assert`): the CFG is partial. A suppressing manager then keeps a `(candidate)` suppression edge and a propagation edge, because its own exception can escape.
+- **Unresolved**: unchanged. The exception propagates and the CFG is partial with the "cannot be statically proven" limitation.
+
+`return`, `break`, `continue` and normal completion always run the cleanup and ignore the result. Implicit exceptions in the block follow the same routes but remain candidates, so the CFG is partial. Regression tests: `test_cfg_context_manager_suppression.py`.
+
    - UI views (e.g. `ScopeMetricsTable.tsx`) rely on this ordering for predictable user navigation.
 
 ---
@@ -804,6 +825,7 @@ Every technical claim in this document is verified against the upstream regressi
 | **Cost Composition** | `cost_composer.py` | `test_interprocedural.py` | Linear helper in linear loop (`test_helper_called_n_times_quadratic`), sequential helpers (`test_two_sequential_helpers`). |
 | **Scope Discovery** | `scope_discovery.py` | `test_scope_discovery.py` | Canonical ordering (`test_exactly_one_module_scope`), AST immutability (`test_ast_not_mutated_by_discovery`). |
 | **CFG & Cyclomatic** | `cfg_builder.py` | `test_cfg_builder.py`, `test_cfg_control_flow.py`, `test_cfg_cyclomatic.py`, `test_cfg_generators.py` | Basic blocks (`test_straight_line_statements`), control flow branching (`test_if_else_branching`), decision points (`test_boolean_and_short_circuit_sub_blocks`), generator suspension paths (`test_yield_in_while_condition_is_on_the_repeated_test_path`). |
+| **Context-Manager Suppression** | `context_managers.py`, `property_resolution.py`, `cfg_builder.py` | `test_cfg_context_manager_suppression.py` | Proven results (`test_true_result_suppresses`, `test_false_result_propagates`), dynamic results (`test_unsupported_or_dynamic_result_stays_partial`), patched classes (`test_patched_or_rebound_class_stays_partial`), async dispatch (`test_async_exit_results`), no execution (`test_managers_are_never_instantiated_or_executed`). |
 | **Structural Metrics** | `structural_analyzer.py` | `test_structural_metrics.py` | Node distribution (`test_case_01_empty_module`), control nesting (`test_try_except_finally_nesting`), iterative traversal (`test_iterative_deeply_nested_traversal`). |
 | **Halstead Metrics** | `halstead_analyzer.py` | `test_halstead_metrics.py` | Tripartite coverage (`test_case_01_full_ordinary_function`), token normalization (`test_operand_type_segregation`). |
 | **Unified Pipeline** | `metrics_pipeline.py` | `test_metrics_pipeline_integration.py` | End-to-end integration with `ComplexityAnalyzer` and `AnalyzeResponse`. |
