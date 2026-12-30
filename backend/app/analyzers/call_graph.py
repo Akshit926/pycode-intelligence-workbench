@@ -17,6 +17,7 @@ from app.analyzers.property_resolution import (
 )
 
 from app.analyzers.generator_delegation import AsyncBound, Delegation, DelegationResolver
+from app.analyzers.iterator_state import collect_iterator_bounds
 
 from app.analyzers.container_receivers import BUILTIN_CONTAINER_METHODS, ContainerReceivers, Receiver
 
@@ -130,6 +131,7 @@ class CallGraph:
         self.container_receivers = ContainerReceivers(function_index)
         self.delegation_resolver = DelegationResolver(function_index)
         self.async_bounds: Dict[ast.expr, AsyncBound] = {}
+        self.iterator_bounds = collect_iterator_bounds(function_index, self.delegation_resolver)
         self.call_sites: List[CallSite] = []
         self.adj_list: Dict[str, Set[str]] = {fid: set() for fid in self.index.functions}
         self.reverse_adj_list: Dict[str, Set[str]] = {fid: set() for fid in self.index.functions}
@@ -549,6 +551,12 @@ class CallGraph:
 
             def visit_Call(self, node: ast.Call):
                 immediate_lambdas.update(id(lam) for lam in _immediately_invoked_lambdas(node))
+                proof = self.outer.iterator_bounds.get(node)
+                if proof is not None and proof.count is not None:
+                    # Proven constant construction and iteration with literal
+                    # arguments: there is no unresolved call to record.
+                    self.generic_visit(node)
+                    return
                 callee_info, unresolved_reason = self.outer.index.resolve_call(caller_id, node)
                 lookups = self.outer.property_resolver
                 # ``getattr(obj, "name")(...)`` calls the proven method.
@@ -715,7 +723,7 @@ class CallGraph:
                         self.outer.unresolved_calls.append(site)
                     self.outer.index.functions[caller_id].call_sites.append(site)
 
-                if is_in_async_loop:
+                if is_in_async_loop or self.outer.iterator_bounds:
                     site.enclosing_loops = tuple(effective_loop_stack)
 
                 if is_super_call:

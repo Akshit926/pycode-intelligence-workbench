@@ -3,6 +3,7 @@ from typing import List, Dict, Any, Optional, Set, Tuple
 
 from app.analyzers.function_index import FunctionIndex, iter_scope_nodes
 from app.analyzers.generator_delegation import AsyncBound, DelegationResolver, fixed_range_count
+from app.analyzers.iterator_state import IteratorBound, collect_iterator_bounds
 
 
 def _has_own_break(loop: ast.AST) -> bool:
@@ -31,8 +32,10 @@ class LoopInfo:
         has_break: bool = False,
         column: int = 0,
         async_bound: Optional[AsyncBound] = None,
+        iterator_bound: Optional[IteratorBound] = None,
     ):
         self.async_bound = async_bound
+        self.iterator_bound = iterator_bound
         self.loop_id = loop_id
         self.loop_type = loop_type
         self.lineno = lineno
@@ -81,6 +84,13 @@ class LoopInfo:
                 bound_provenance=bound.provenance if bound else None,
                 bound_limitations=list(bound.limitations) if bound else [self.reasoning],
             )
+        if self.iterator_bound:
+            result.update(
+                bound_status=self.iterator_bound.status,
+                iteration_bound=self.iterator_bound.count,
+                bound_provenance=self.iterator_bound.provenance,
+                bound_limitations=list(self.iterator_bound.limitations),
+            )
         return result
 
     def compute_tree_complexity(self) -> Any:
@@ -125,6 +135,7 @@ class LoopAnalyzer:
         self, tree: ast.AST, skip_nested_functions: bool = False,
         module_tree: Optional[ast.Module] = None,
         async_bounds: Optional[Dict[ast.expr, AsyncBound]] = None,
+        iterator_bounds: Optional[Dict[ast.expr, IteratorBound]] = None,
     ) -> List[LoopInfo]:
         self.loops = []
         self._loop_counter = 0
@@ -142,6 +153,12 @@ class LoopAnalyzer:
                         bound = resolver.async_bound(fid, node.iter)
                         if bound is not None:
                             self._async_bounds[node.iter] = bound
+
+        self._iterator_bounds = iterator_bounds if iterator_bounds is not None else {}
+        if (iterator_bounds is None and isinstance(module, ast.Module)
+                and any(isinstance(n, ast.ClassDef) for n in module.body)):
+            index = FunctionIndex.from_ast(module)
+            self._iterator_bounds = collect_iterator_bounds(index, DelegationResolver(index))
 
         scope_key = id(tree)
         if scope_key in self._scope_shadow_cache:
@@ -304,6 +321,18 @@ class LoopAnalyzer:
             node.iter, outer_vars
         )
 
+        iterator = self._iterator_bounds.get(node.iter)
+        if iterator is not None:
+            is_dep, dep_deg = False, 0.0
+            if iterator.count is None:
+                bound_symbol, complexity_class = "unknown", "Unknown"
+                reasoning = f"Iteration over '{iterable_str}' is unresolved: {iterator.limitations[0]}"
+            else:
+                bound_symbol, complexity_class = "constant", "O(1)"
+                qualifier = "at most" if iterator.limitations else "exactly"
+                reasoning = (f"Local iterator '{iterable_str}' yields {qualifier} "
+                             f"{iterator.count} items ({iterator.provenance}).")
+
         return LoopInfo(
             loop_id=loop_id,
             loop_type="for",
@@ -319,6 +348,7 @@ class LoopAnalyzer:
             is_dependent_on_outer=is_dep,
             dependent_degree=dep_deg,
             has_break=has_break,
+            iterator_bound=iterator,
         )
 
     def _inspect_for_iterable(
