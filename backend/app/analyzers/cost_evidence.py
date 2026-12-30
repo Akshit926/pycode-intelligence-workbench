@@ -333,6 +333,10 @@ def _call_evidence(
         receiver_evidence = _clip_list([description])
         if site.delegation.kind == "linear":
             assumptions = ["The range bound is a valid integer input size; delegated iteration is measured up to exhaustion."]
+    elif getattr(site, "property_lambda", None) is not None and complete:
+        source_kind = "resolved_user_function"
+        target = site.property_lambda.getter.func_id
+        receiver_evidence = _clip_list([description])
     elif site.is_builtin:
         source_kind, target, receiver_evidence, assumptions = _builtin_call_classification(
             composer, site, description
