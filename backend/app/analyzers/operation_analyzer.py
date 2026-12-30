@@ -96,6 +96,8 @@ class OperationReport:
         self.has_quadratic_insert: bool = False
         self.has_repeated_sort_in_loop: bool = False
         self.has_string_concat_in_loop: bool = False
+        self.string_concat_in_loops: List[Dict[str, Any]] = []
+        self.unresolved_loop_accumulators: List[Dict[str, Any]] = []
         self.has_list_copy: bool = False
         self.has_slice_in_loop: bool = False
         self.has_copy_in_loop: bool = False
@@ -1649,6 +1651,8 @@ class OperationAnalyzer:
             part = self.analyze(scope, eager_annotations=eager, module_tree=module_tree, container_calls=container_calls)
             merged.operations.extend(part.operations)
             merged.unresolved_slices.extend(part.unresolved_slices)
+            merged.string_concat_in_loops.extend(part.string_concat_in_loops)
+            merged.unresolved_loop_accumulators.extend(part.unresolved_loop_accumulators)
             merged.deferred_callbacks.extend(part.deferred_callbacks)
             merged.repeated_callbacks.extend(part.repeated_callbacks)
             merged.detected_allocations.extend(part.detected_allocations)
@@ -2290,7 +2294,86 @@ class OperationAnalyzer:
                                     "Consider converting the container to a 'set' or 'dict' for average O(1) lookups."
                                 )
 
-        def process_statement(stmt: ast.stmt, current_env: Dict[str, str]):
+        loop_stack: List[Dict[str, Any]] = []
+
+        def _norm_type(t: str) -> str:
+            return t[:-2] if t.endswith("()") else t
+
+        def _expr_reads_name(expr: Optional[ast.AST], name: str) -> bool:
+            if expr is None:
+                return False
+            return any(isinstance(n, ast.Name) and n.id == name for n in ast.walk(expr))
+
+        def _record_loop_accumulator_add(
+            stmt_node: ast.stmt,
+            target_name: Optional[str],
+            rhs_expr: ast.AST,
+            current_env: Dict[str, str],
+        ) -> None:
+            if not loop_stack:
+                return
+            lineno = getattr(stmt_node, "lineno", 0)
+
+            # Determine which enclosing loops the accumulator actually persists
+            # across (i.e. was not unconditionally reset at the top level of
+            # that loop's body before this addition).
+            reset_idx = -1
+            if target_name is not None:
+                for idx, frame in enumerate(loop_stack):
+                    if target_name in frame["reset_names"]:
+                        reset_idx = idx
+            growing_loops = loop_stack[reset_idx + 1:]
+            outer_loops = loop_stack[:reset_idx + 1]
+            if not growing_loops:
+                return
+
+            growing_non_const = [f for f in growing_loops if not f["is_constant"]]
+            if not growing_non_const:
+                return
+
+            if target_name is not None and target_name not in untracked_bound_names:
+                target_type = _norm_type(current_env.get(target_name, "unknown"))
+            else:
+                target_type = "unknown"
+            val_type = _norm_type(LocalTypeInference.infer_expr_type(rhs_expr, current_env, shadowed_names))
+
+            if target_type == "str":
+                report.has_string_concat_in_loop = True
+                report.string_concat_in_loops.append({
+                    "line": lineno,
+                    "target": target_name,
+                    "growing_loop_lines": [f["lineno"] for f in growing_loops],
+                    "outer_loop_lines": [f["lineno"] for f in outer_loops],
+                    "loop_depth": len(loop_stack),
+                })
+                report.optimization_hints.append(
+                    f"Potential repeated string concatenation ('+=') inside a loop on line {lineno}. "
+                    "In Python, repeatedly appending to an immutable string can lead to repeated memory reallocation "
+                    "and copying (O(n²)); consider accumulating parts in a list and using ''.join(...) for linear O(n) performance."
+                )
+            elif target_type in ("int", "float", "bool", "list", "dict", "set", "frozenset", "tuple", "bytes") or val_type in ("int", "float", "bool"):
+                # Proven non-string accumulator (numeric addition or in-place
+                # list extension): not quadratic string concatenation.
+                return
+            else:
+                target_label = target_name or "<expression>"
+                report.unresolved_loop_accumulators.append({
+                    "line": lineno,
+                    "target": target_label,
+                    "loop_lines": [f["lineno"] for f in growing_non_const],
+                    "loop_depth": len(growing_non_const),
+                    "reason": (
+                        f"Loop accumulator '{target_label}' on line {lineno} uses repeated addition "
+                        "without an established accumulator type; repeated immutable string concatenation "
+                        "cost cannot be proven or ruled out statically."
+                    ),
+                })
+
+        def process_statement(
+            stmt: ast.stmt,
+            current_env: Dict[str, str],
+            top_level_of_loop: Optional[Dict[str, Any]] = None,
+        ):
             """Process one statement and return (fallthrough outcomes, exit envs).
 
             Exit environments are used for control-flow-sensitive loop merges.
@@ -2312,14 +2395,34 @@ class OperationAnalyzer:
                     else ann_type
                 )
                 if isinstance(stmt.target, ast.Name):
+                    if (
+                        top_level_of_loop is not None
+                        and stmt.value is not None
+                        and not _expr_reads_name(stmt.value, stmt.target.id)
+                    ):
+                        top_level_of_loop["reset_names"].add(stmt.target.id)
                     current_env[stmt.target.id] = chosen
                 return {"normal"}, {}
 
             if isinstance(stmt, ast.Assign):
+                if (
+                    id(stmt) in loop_nodes
+                    and len(stmt.targets) == 1
+                    and isinstance(stmt.targets[0], ast.Name)
+                    and isinstance(stmt.value, ast.BinOp)
+                    and isinstance(stmt.value.op, ast.Add)
+                ):
+                    target_name = stmt.targets[0].id
+                    if isinstance(stmt.value.left, ast.Name) and stmt.value.left.id == target_name:
+                        _record_loop_accumulator_add(stmt, target_name, stmt.value.right, current_env)
+                    elif isinstance(stmt.value.right, ast.Name) and stmt.value.right.id == target_name:
+                        _record_loop_accumulator_add(stmt, target_name, stmt.value.left, current_env)
                 inspect_node_operations(stmt, current_env)
                 val_type = value_type(stmt.value, current_env)
                 for t in stmt.targets:
                     if isinstance(t, ast.Name):
+                        if top_level_of_loop is not None and not _expr_reads_name(stmt.value, t.id):
+                            top_level_of_loop["reset_names"].add(t.id)
                         current_env[t.id] = val_type
                     elif isinstance(t, (ast.Tuple, ast.List)):
                         # Unpacking binds each element separately; none of
@@ -2332,21 +2435,9 @@ class OperationAnalyzer:
 
             if isinstance(stmt, ast.AugAssign):
                 in_loop = id(stmt) in loop_nodes
-                lineno = getattr(stmt, "lineno", 0)
-
                 if in_loop and isinstance(stmt.op, ast.Add):
                     target_name = stmt.target.id if isinstance(stmt.target, ast.Name) else None
-                    target_type = current_env.get(target_name, "unknown") if target_name else "unknown"
-                    val_type = LocalTypeInference.infer_expr_type(stmt.value, current_env, shadowed_names)
-
-                    # Only flag string concatenation if variable or value is confirmed str
-                    if target_type == "str" or val_type == "str":
-                        report.has_string_concat_in_loop = True
-                        report.optimization_hints.append(
-                            f"Potential repeated string concatenation ('+=') inside a loop on line {lineno}. "
-                            "In Python, repeatedly appending to an immutable string can lead to repeated memory reallocation "
-                            "and copying (O(n²)); consider accumulating parts in a list and using ''.join(...) for linear O(n) performance."
-                        )
+                    _record_loop_accumulator_add(stmt, target_name, stmt.value, current_env)
                 inspect_node_operations(stmt, current_env)
                 return {"normal"}, {}
 
@@ -2404,8 +2495,15 @@ class OperationAnalyzer:
                     iter_count = _constant_iter_size(stmt.iter, shadowed_names)
                     body_entry = pre_env.copy()
                     # Assigning the loop target overwrites the previous local type.
+                    # An unrebound range(...) iterator always yields int values.
+                    is_builtin_range = (
+                        isinstance(stmt.iter, ast.Call)
+                        and isinstance(stmt.iter.func, ast.Name)
+                        and stmt.iter.func.id == "range"
+                        and "range" not in shadowed_names
+                    )
                     if isinstance(stmt.target, ast.Name):
-                        body_entry[stmt.target.id] = "unknown"
+                        body_entry[stmt.target.id] = "int" if is_builtin_range else "unknown"
                     elif isinstance(stmt.target, (ast.Tuple, ast.List)):
                         for target in ast.walk(stmt.target):
                             if isinstance(target, ast.Name):
@@ -2417,7 +2515,18 @@ class OperationAnalyzer:
                     while_constant = _constant_bool_value(stmt.test)
 
                 body_env = body_entry.copy()
-                body_outcomes, body_exits = process_statements(stmt.body, body_env)
+                loop_frame = {
+                    "lineno": getattr(stmt, "lineno", 0),
+                    "col_offset": getattr(stmt, "col_offset", 0),
+                    "is_constant": (iter_count is not None) if isinstance(stmt, (ast.For, ast.AsyncFor)) else (while_constant is False),
+                    "is_async": isinstance(stmt, ast.AsyncFor),
+                    "reset_names": set(),
+                }
+                loop_stack.append(loop_frame)
+                try:
+                    body_outcomes, body_exits = process_statements(stmt.body, body_env, top_level_of_loop=loop_frame)
+                finally:
+                    loop_stack.pop()
 
                 break_envs = []
                 if "break" in body_exits:
@@ -2509,7 +2618,11 @@ class OperationAnalyzer:
             inspect_node_operations(stmt, current_env)
             return {"normal"}, {}
 
-        def process_statements(statements: List[ast.stmt], current_env: Dict[str, str]):
+        def process_statements(
+            statements: List[ast.stmt],
+            current_env: Dict[str, str],
+            top_level_of_loop: Optional[Dict[str, Any]] = None,
+        ):
             """Process a statement list and collect normal/control-flow exit states."""
             outcomes = {"normal"}
             exits: Dict[str, Dict[str, str]] = {}
@@ -2517,7 +2630,7 @@ class OperationAnalyzer:
             for sub in statements:
                 if "normal" not in outcomes:
                     break
-                sub_outcomes, sub_exits = process_statement(sub, current_env)
+                sub_outcomes, sub_exits = process_statement(sub, current_env, top_level_of_loop=top_level_of_loop)
 
                 outcomes = set(sub_outcomes)
                 for kind, env in sub_exits.items():
