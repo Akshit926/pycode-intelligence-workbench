@@ -181,7 +181,7 @@ If a local variable shares its name with an indexed function, the name is record
    - **External Function**: If unindexed and non-builtin, returns `unresolved_reason = "unresolved_external:{name}"`.
 2. **Method Calls (`ast.Attribute`)**:
    - **`self.method(...)` or `cls.method(...)`**: If caller is within a class scope (`parent_scope_id` starts with `"class:"`), resolves to matching method in the same class. If not found in the immediate class scope, returns `unresolved_reason = "unresolved_method:{attr_name}"`.
-   - **Canonical `super().method(...)`**: Resolved statically only for zero-argument `super().method(...)` inside non-static class methods when `super` is not shadowed or rebound and the single-inheritance ancestor chain to the defining method is statically established from the submitted AST (single-level or multi-level inheritance, without executing class bodies or importing modules). Calls remain explicitly unresolved (`unresolved_reason = "dynamic_dispatch:{attr_name}"`, and are not coerced into built-in container method models) when:
+   - **Canonical `super().method(...)`**: Resolved statically only for zero-argument `super().method(...)`, and the equivalent `super(CurrentClass, receiver).method(...)`, inside non-static class methods. In the explicit form, `CurrentClass` must denote the lexically enclosing class and `receiver` must be the method's first parameter, never rebound. Resolution applies when `super` is not shadowed or rebound and the single-inheritance ancestor chain to the defining method is statically established from the submitted AST (single-level or multi-level inheritance, without executing class bodies or importing modules). Calls remain explicitly unresolved (`unresolved_reason = "dynamic_dispatch:{attr_name}"`, and are not coerced into built-in container method models) when:
      - multiple inheritance is present anywhere in the class hierarchy (or on a subclass that can redirect cooperative `super()` dispatch);
      - any base in the chain is external/built-in/imported, dynamic, conditional, forward-referenced at the same lexical scope, or rebound/deleted (including tuple/list unpacking);
      - any class or resolved ancestor declares an unknown/custom metaclass (other than `type` / `abc.ABCMeta`) or `**kwargs` class keywords;
@@ -275,7 +275,7 @@ If the loop calls a nested helper that rebinds a condition variable through `non
 
 ### 5.3 Finite async iteration
 
-For a direct call to a unique, visible, undecorated local async generator, the analyzer checks the entire body. It accepts a sequence of unconditional literal or bare yields, or one simple loop with one yield per item. The loop can iterate over a list or tuple of scalar literals or an unshadowed built-in `range` with fixed integer arguments and a nonzero step. A single positional literal argument can supply the sequence or the stop in `range(stop)`. One additional local generator may forward a proven source using `async for` and literal arguments.
+For a direct call to a unique, visible, undecorated local async generator, the analyzer checks the entire body. It accepts a sequence of unconditional literal or bare yields, one simple loop with one yield per item, or a straight-line sequence of such segments (literal yields and simple synchronous loops in any order), whose counts are summed. A filtered segment makes the total an upper bound, and any other statement in the sequence (branches, assignments, `while`, `return`, `async for`, awaited yields) leaves the source unresolved. The loop can iterate over a list or tuple of scalar literals or an unshadowed built-in `range` with fixed integer arguments and a nonzero step. A single positional literal argument can supply the sequence or the stop in `range(stop)`. One additional local generator may forward a proven source using `async for` and literal arguments.
 
 ```python
 async def source(stop):
@@ -594,6 +594,27 @@ Routing reuses explicit-raise dispatch: a handler that catches every possible cl
 
 Limitations: a `try` whose body has modeled sources reports a versioned "conservative candidates" limitation; a body with unmodeled operations (`import`, `match` patterns, decorator application, async iteration/comprehensions/context managers, deferred generator-expression execution, exception injection at `yield`) keeps the coarse try-entry candidate dispatch and reports which operations were not modeled. Statement bodies that provably cannot raise keep their handlers unreachable. Implicit exceptions raised outside any `try`/`finally`/`with` are not drawn, since they simply leave the scope. Regression tests: `test_cfg_implicit_exceptions.py`.
 
+### Exception Suppression by Source-Defined Context Managers
+
+A `with` block swallows an exception exactly when the manager's `__exit__` returns a true value (`__aexit__` for `async with`). For classes defined in the analyzed source, `backend/app/analyzers/context_managers.py` establishes that value from syntax alone (issue #321). No manager is instantiated and no method is executed.
+
+| Requirement | Proven | Left unresolved |
+|---|---|---|
+| Receiver | `with Guard():`, or a name bound only to `Guard()` calls in the same scope | parameters (annotated or not), `self`, factories, conflicting or `nonlocal` bindings, `as (a, b)` targets |
+| Class | one unconditional class whose bases are all source classes (C3 order) | imported or computed bases, unknown class decorators, custom metaclasses, `__new__` |
+| Methods | plain `def __enter__`/`__exit__`, or `async def __aenter__`/`__aexit__`, accepting the protocol's arguments | decorated, generator, reassigned, redefined or missing methods; a plain `def __aexit__` |
+| Mutation | none found | writes to the method, `__class__` or `__bases__`; `setattr`; the method named in a string (`mock.patch.object`); the class passed to a call; `globals()`/`exec` writes |
+| Return value | every `return`, and falling off the end, has one truth value built from a constant, `not` of a constant, or no value | names, calls, comparisons, `and`/`or`, or paths that disagree |
+
+Routing:
+
+- **Suppressing**: the exception runs the cleanup and continues after the `with` statement. The edge is labelled `suppressed by Guard.__exit__ (line N)`.
+- **Propagating**: the exception runs the cleanup and leaves the block. The cleanup edge is labelled `not suppressed by Guard.__exit__ (line N)`.
+- **Exit method that may itself raise** (its body has an operation from the implicit-exception table, `raise` or `assert`): the CFG is partial. A suppressing manager then keeps a `(candidate)` suppression edge and a propagation edge, because its own exception can escape.
+- **Unresolved**: unchanged. The exception propagates and the CFG is partial with the "cannot be statically proven" limitation.
+
+`return`, `break`, `continue` and normal completion always run the cleanup and ignore the result. Implicit exceptions in the block follow the same routes but remain candidates, so the CFG is partial. Regression tests: `test_cfg_context_manager_suppression.py`.
+
    - UI views (e.g. `ScopeMetricsTable.tsx`) rely on this ordering for predictable user navigation.
 
 ---
@@ -805,6 +826,7 @@ Every technical claim in this document is verified against the upstream regressi
 | **Cost Composition** | `cost_composer.py` | `test_interprocedural.py` | Linear helper in linear loop (`test_helper_called_n_times_quadratic`), sequential helpers (`test_two_sequential_helpers`). |
 | **Scope Discovery** | `scope_discovery.py` | `test_scope_discovery.py` | Canonical ordering (`test_exactly_one_module_scope`), AST immutability (`test_ast_not_mutated_by_discovery`). |
 | **CFG & Cyclomatic** | `cfg_builder.py` | `test_cfg_builder.py`, `test_cfg_control_flow.py`, `test_cfg_cyclomatic.py`, `test_cfg_generators.py` | Basic blocks (`test_straight_line_statements`), control flow branching (`test_if_else_branching`), decision points (`test_boolean_and_short_circuit_sub_blocks`), generator suspension paths (`test_yield_in_while_condition_is_on_the_repeated_test_path`). |
+| **Context-Manager Suppression** | `context_managers.py`, `property_resolution.py`, `cfg_builder.py` | `test_cfg_context_manager_suppression.py` | Proven results (`test_true_result_suppresses`, `test_false_result_propagates`), dynamic results (`test_unsupported_or_dynamic_result_stays_partial`), patched classes (`test_patched_or_rebound_class_stays_partial`), async dispatch (`test_async_exit_results`), no execution (`test_managers_are_never_instantiated_or_executed`). |
 | **Structural Metrics** | `structural_analyzer.py` | `test_structural_metrics.py` | Node distribution (`test_case_01_empty_module`), control nesting (`test_try_except_finally_nesting`), iterative traversal (`test_iterative_deeply_nested_traversal`). |
 | **Halstead Metrics** | `halstead_analyzer.py` | `test_halstead_metrics.py` | Tripartite coverage (`test_case_01_full_ordinary_function`), token normalization (`test_operand_type_segregation`). |
 | **Unified Pipeline** | `metrics_pipeline.py` | `test_metrics_pipeline_integration.py` | End-to-end integration with `ComplexityAnalyzer` and `AnalyzeResponse`. |
@@ -837,3 +859,15 @@ When contributing new rules, adhere to the architectural layers:
 | New built-in or container cost | `backend/app/analyzers/cost_composer.py` | `backend/tests/test_interprocedural.py` |
 | New CFG branch or AST visitor | `backend/app/analyzers/cfg_builder.py` | `backend/tests/test_cfg_control_flow.py` |
 | New Halstead token categorization | `backend/app/analyzers/halstead_analyzer.py` | `backend/tests/test_halstead_metrics.py` |
+
+## Unequal divide-and-conquer (Akra-Bazzi)
+
+Recurrences `T(n) = T(b1 n) + T(b2 n) + ... + f(n)` with constant fractions `0 < bi < 1` are solved with the Akra-Bazzi theorem. `p` is the root of `sum bi^p = 1`, and for `f(n) = n^d log^k n` the bound is `n^p` when `p > d`, `n^d log^(k+1) n` when `p = d`, and `n^d log^k n` when `p < d`.
+
+It applies only when all of these are proven; otherwise the result is `UNSUPPORTED`:
+
+- The function has one parameter, and each call passes `n // m`, `k * n // m` or the `/` forms with `0 < k < m`, not all equal.
+- Every call runs on the same path, the parameter is never reassigned, and there is a base case such as `if n <= 1: return`.
+- The local work has no calls other than `range`, no conditional expressions or comprehensions, and builds no lists, sets, dicts or powers.
+
+Assumptions and limits: subproblem sizes are rounded by floor or ceiling, which does not change the bound. A bound that depends on local work known only as an upper bound is reported as `O`, not `Θ`. Multiple parameters, mutual recursion, fractions held in variables, `int(...)` wrappers and memoized or looped recursion are not handled by this path.
