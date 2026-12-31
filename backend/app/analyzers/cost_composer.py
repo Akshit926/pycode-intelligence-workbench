@@ -1,4 +1,5 @@
 import ast
+import copy
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from app.analyzers.complexity_classes import ComplexityClass
@@ -22,8 +23,16 @@ from app.analyzers.operation_analyzer import (
     LocalTypeInference,
     OperationAnalyzer,
     OperationReport,
+    _is_constant_sized_iter,
     _scope_body,
     is_constant_sized_materializing_call,
+)
+from app.analyzers.operand_costs import (
+    GENERIC_SYMBOL,
+    UNPACKING,
+    SizedOperation,
+    choose_symbols,
+    resolve_size,
 )
 from app.analyzers.stdlib_cost_model import (
     SEQUENCE_OPERATIONS,
@@ -438,6 +447,13 @@ def _receiver_annotation(scope: Optional[ast.AST], name: str) -> Optional[ast.AS
         if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name:
             return node.annotation
     return None
+
+
+def _loop_bound_for(
+    loop_bounds: Dict[Tuple[int, int], Optional[ComplexityClass]], node: ast.AST
+) -> Optional[ComplexityClass]:
+    """The bound of a loop statement; ``LoopInfo`` columns are one-based."""
+    return loop_bounds.get((getattr(node, "lineno", 0), getattr(node, "col_offset", 0) + 1))
 
 
 class FunctionCost:
@@ -938,6 +954,10 @@ class CostComposer:
             builtin_class = ComplexityClass.dominant_of(builtin_class, ComplexityClass.linearithmic())
             cost.detected_patterns.append("Sorting operation (O(n log n))")
 
+        if op_report.has_linear_search:
+            builtin_class = ComplexityClass.dominant_of(builtin_class, ComplexityClass.linear())
+            cost.detected_patterns.append("Membership test on a list or tuple (O(n))")
+
         if op_report.has_linear_search_in_loop or op_report.has_slice_in_loop or op_report.has_copy_in_loop or op_report.has_quadratic_insert:
             builtin_class = ComplexityClass.dominant_of(builtin_class, ComplexityClass.linear())
 
@@ -945,6 +965,13 @@ class CostComposer:
             alloc_time = ComplexityClass.from_big_o(op_report.space_complexity_from_allocations)
             builtin_class = ComplexityClass.dominant_of(builtin_class, alloc_time)
             cost.detected_patterns.append(f"Array allocation ({alloc_time.big_o})")
+
+        # Unpacking, set operators and list equality walk or copy their
+        # operands without any call to price (issue #346).
+        sized_time, sized_space = self._sized_operation_costs(
+            func_info, op_report, loops, cost, recurrence_rel
+        )
+        builtin_class = ComplexityClass.dominant_of(builtin_class, sized_time)
 
         # Check comprehensions directly in this function body
         sync_comp_count = 0
@@ -1168,6 +1195,7 @@ class CostComposer:
             if op_report.space_complexity_from_allocations != "O(1)":
                 local_alloc_class = ComplexityClass.from_big_o(op_report.space_complexity_from_allocations)
                 cost.detected_patterns.append(f"Auxiliary memory allocation: {local_alloc_class.big_o}")
+            local_alloc_class = ComplexityClass.dominant_of(local_alloc_class, sized_space)
             if not has_unknown_iteration:
                 for site in self.call_graph.call_sites:
                     if site.caller_id != func_id or not site.is_in_loop:
@@ -1263,6 +1291,171 @@ class CostComposer:
             )
 
         self.computed_costs[func_id] = cost
+
+    def _sized_operation_costs(
+        self,
+        func_info: FunctionInfo,
+        op_report: OperationReport,
+        loops: List[LoopInfo],
+        cost: FunctionCost,
+        recurrence: Optional[RecurrenceRelation],
+    ) -> Tuple[ComplexityClass, ComplexityClass]:
+        """``(time, space)`` of operations priced by the size of their operands."""
+        total_time = total_space = ComplexityClass.constant()
+        if not op_report.sized_operations:
+            return total_time, total_space
+
+        loop_bounds: Dict[Tuple[int, int], Optional[ComplexityClass]] = {}
+        pending = list(loops)
+        while pending:
+            loop = pending.pop()
+            loop_bounds[(loop.lineno, loop.column)] = self._single_loop_bound(loop)
+            pending.extend(loop.children)
+        # A recurrence is written in the name of the input it shrinks.
+        recurrence_symbols: Set[str] = set()
+        if recurrence is not None and recurrence.is_solved:
+            recurrence_symbols = ComplexityClass._get_class_vars(recurrence.solved_complexity)
+        generic = next(iter(recurrence_symbols)) if len(recurrence_symbols) == 1 else GENERIC_SYMBOL
+        symbols = self._size_symbols(func_info, op_report, loop_bounds, recurrence_symbols)
+        shadowed = self._shadowed_names_for_caller(func_info.func_id)
+
+        def iterations(node: ast.AST) -> ComplexityClass:
+            if isinstance(node, ast.comprehension):
+                if node.iter in self.call_graph.async_bounds or _is_constant_sized_iter(node.iter, shadowed):
+                    return ComplexityClass.constant()
+                if isinstance(node.iter, ast.Name) and node.iter.id in symbols:
+                    return ComplexityClass.linear(symbols[node.iter.id])
+                return ComplexityClass.linear(generic)
+            # An unknown bound already makes the scope PARTIAL; charge one pass.
+            return _loop_bound_for(loop_bounds, node) or ComplexityClass.constant()
+
+        def repeated(nodes: Any) -> ComplexityClass:
+            factor = ComplexityClass.constant()
+            for node in nodes:
+                factor = ComplexityClass.multiply(factor, iterations(node))
+            return factor
+
+        def compose(operation: SizedOperation) -> Tuple[ComplexityClass, ComplexityClass, ComplexityClass]:
+            """``(time of one pass, time with loops, space)``."""
+            time = resolve_size(operation.time, symbols, generic)
+            space = resolve_size(operation.space, symbols, generic)
+            if operation.accumulator is not None and operation.growing_loops:
+                # ``res = [*res, *part]`` grows by ``part`` on every pass, so
+                # the last copy is as large as everything added before it.
+                added = resolve_size(operation.added_size(), symbols, generic)
+                growth = ComplexityClass.multiply(
+                    repeated(operation.enclosing[-operation.growing_loops:]), added
+                )
+                time = ComplexityClass.dominant_of(growth if operation.starts_fixed else time, growth)
+                space = ComplexityClass.dominant_of(growth if operation.starts_fixed else space, growth)
+            factor = repeated(operation.enclosing)
+            factor_vars, time_vars = ComplexityClass._get_class_vars(factor), ComplexityClass._get_class_vars(time)
+            # Write n*m and m*log n rather than m*n and log n*m.
+            swap = factor.category == "logarithmic" or ("n" in time_vars and "n" not in factor_vars)
+            scaled = ComplexityClass.multiply(*((time, factor) if swap else (factor, time)))
+            if not operation.is_tight:
+                scaled = ComplexityClass.from_big_o(scaled.big_o, is_tight=False)
+            if operation.is_comprehension_element:
+                # The comprehension keeps every result.
+                space = ComplexityClass.multiply(factor, space)
+            return time, scaled, space
+
+        composed: Dict[Any, Tuple[ComplexityClass, ComplexityClass, ComplexityClass]] = {}
+        entries = {
+            id(entry["sized_operation"]): entry for entry in op_report.operations if "sized_operation" in entry
+        }
+        for operation in op_report.sized_operations:
+            if (
+                operation.kind == UNPACKING
+                and operation.is_comprehension_element
+                and op_report.space_complexity_from_allocations == "O(n²)"
+                and all(isinstance(node, ast.comprehension) for node in operation.enclosing)
+            ):
+                # Already priced as a matrix allocation.
+                continue
+            key = (
+                operation.time, operation.space, operation.operands, operation.accumulator is not None,
+                tuple(id(node) for node in operation.enclosing), operation.growing_loops,
+                operation.starts_fixed, operation.is_tight, operation.is_comprehension_element,
+            )
+            if key not in composed:
+                composed[key] = compose(operation)
+                total_time = ComplexityClass.dominant_of(total_time, composed[key][1])
+                total_space = ComplexityClass.dominant_of(total_space, composed[key][2])
+            time = composed[key][0]
+            sizes = [
+                f"{symbols.get(name, generic)} = size of '{name}'"
+                for name in dict.fromkeys(operation.time.names())
+            ]
+            legend = f" with {', '.join(sizes)}" if sizes else ""
+            cost.detected_patterns.append(
+                f"Line {operation.line}: {operation.description} ({time.big_o} each time{legend})"
+            )
+            entry = entries[id(operation)]
+            entry["cost"] = time.big_o
+            entry["basis"] = f"{operation.description}{legend}"
+        return total_time, total_space
+
+    def _size_symbols(
+        self,
+        func_info: FunctionInfo,
+        op_report: OperationReport,
+        loop_bounds: Dict[Tuple[int, int], Optional[ComplexityClass]],
+        recurrence_symbols: Set[str],
+    ) -> Dict[str, str]:
+        """Size symbols for the inputs, reusing the symbol of a loop over the same input."""
+        reserved: Set[str] = set(recurrence_symbols)
+        for bound in loop_bounds.values():
+            if bound is not None:
+                reserved |= ComplexityClass._get_class_vars(bound)
+        names: List[str] = []
+        # Sequential work on one input is reported in plain "n", as it is for
+        # calls. Inputs need their own symbol where two of them meet in one
+        # operation, or where a loop multiplies the operation.
+        operand_names: Dict[str, None] = {}  # ordered, without duplicates
+        for operation in op_report.sized_operations:
+            used = [name for size in operation.operands for name in size.names()]
+            has_local = any(size.has_local() for size in operation.operands)
+            if operation.enclosing or has_local or len(set(used)) > 1:
+                operand_names.update(dict.fromkeys(used))
+            if has_local:
+                # "n" already stands for the size that has no input name.
+                reserved.add(GENERIC_SYMBOL)
+        fixed: Dict[str, str] = {name: name for name in operand_names if name in recurrence_symbols}
+        if GENERIC_SYMBOL in reserved:
+            # ``s |= u`` never pays for ``s``, so name the charged inputs first.
+            names.extend(
+                name for operation in op_report.sized_operations
+                for name in operation.time.names() if name in operand_names
+            )
+        iterated: List[str] = []
+        body, kind = _scope_body(func_info.node)
+        for node in iter_execution_nodes(body, scope=kind, eager_annotations=self.index.eager_annotations):
+            if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+                bound = _loop_bound_for(loop_bounds, node)
+                if bound is None:
+                    continue
+                variables = ComplexityClass._get_class_vars(bound)
+                source = node.test if isinstance(node, ast.While) else node.iter
+                if len(variables) == 1:
+                    for child in ast.walk(source):
+                        if isinstance(child, ast.Name) and child.id in operand_names:
+                            fixed.setdefault(child.id, next(iter(variables)))
+            elif isinstance(node, ast.comprehension) and isinstance(node.iter, ast.Name):
+                if node.iter.id in operand_names:
+                    iterated.append(node.iter.id)
+        return choose_symbols([*iterated, *names, *operand_names], fixed, reserved)
+
+    def _single_loop_bound(self, loop: LoopInfo) -> Optional[ComplexityClass]:
+        """Iterations of one loop without its children, or None when unknown."""
+        if self.loop_tree_evaluator is None:
+            bound = ComplexityClass.from_big_o(loop.complexity_class)
+        else:
+            # The same evaluation as the headline, so both use one symbol.
+            alone = copy.copy(loop)
+            alone.children = []
+            bound = self.loop_tree_evaluator([alone])[0]
+        return None if bound.category in ("unknown", "unsupported") else bound
 
     def _detect_retained_loop_appends(self, node: ast.AST) -> bool:
         """Detects if results from helper calls inside loops are collected into a persistent data structure."""
@@ -4448,12 +4641,19 @@ class CostComposer:
                 f"{fname}() with starred/unpacked arguments has unresolved arity",
             )
 
-        if fname == "sum" and call and len(call.args) >= 2:
-            start_arg = call.args[1]
-            if isinstance(start_arg, (ast.List, ast.Tuple)) or (
-                isinstance(start_arg, ast.Call)
-                and isinstance(start_arg.func, ast.Name)
-                and start_arg.func.id in ("list", "tuple")
+        if fname == "sum" and call and call.args:
+            start_arg = (
+                call.args[1]
+                if len(call.args) >= 2
+                else next((kw.value for kw in call.keywords if kw.arg == "start"), None)
+            )
+            if start_arg is not None and (
+                isinstance(start_arg, (ast.List, ast.Tuple))
+                or (
+                    isinstance(start_arg, ast.Call)
+                    and isinstance(start_arg.func, ast.Name)
+                    and start_arg.func.id in ("list", "tuple")
+                )
             ):
                 first_arg = call.args[0]
                 if isinstance(first_arg, ast.ListComp):
