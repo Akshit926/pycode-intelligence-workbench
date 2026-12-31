@@ -201,17 +201,29 @@ A non-call attribute access runs a property accessor only when `obj` is an insta
 - **Member**: an accessor resolves only when the class body binds the name with exactly one built-in `@property` getter (proven with `resolve_origin`, so a user-defined or aliased `property` does not count) and, for writes and deletions, at most one `@name.setter`/`@name.deleter` of that kind. Plain methods, literal class attributes and a property without that accessor run nothing. `@name.getter`, repeated or conditional definitions, other decorators and non-literal assignments in the body leave the access unresolved. So does an override of the method that intercepts it: `__getattribute__` for reads, `__setattr__` (or a `frozen` dataclass) for writes, `__delattr__` (or a `frozen` dataclass) for deletions.
 - **Access kinds**: assignment targets include annotated assignments with a value, unpacking, `for` and comprehension targets and `with ... as` targets. A bare annotation (`obj.value: int`) assigns nothing. `obj.value += x` runs the getter, then `x`, then the setter. `Class.value` and `cls.value` in a `classmethod` act on the property object and run nothing. Zero-argument `super().value` resolves a read to the next class in a single-inheritance chain; assigning or deleting through `super()` raises, so it runs nothing.
 - **Unresolved accesses**: if the source defines an accessor of the needed kind with that name but the receiver or member cannot be established, one unresolved site is recorded (`unresolved_reason = "unresolved_property:{name}:{code}"`, codes such as `unproven_receiver`, `ambiguous_receiver`, `possible_override`, `incomplete_hierarchy`, `custom_descriptor`, `custom_setattr`, `class_patched`). It is an unresolved cost: the scope becomes `PARTIAL` with `LOW` confidence and keeps its known partial work; it is never expanded into one edge per same-named accessor. A class member replaced after definition (`Cls.value = ...`, `setattr`/`delattr`/`del` on a class) unresolves every access to that name. Recursion that passes through an accessor is also unresolved, because no call expression carries arguments for a recurrence.
-- **Limitations**: `setattr`/`delattr` calls on instances, `type(obj).value`, a class patched through an untracked alias, an inherited `__getattribute__`, `__setattr__` or `__delattr__` from an unknown base, a setter or deleter defined under a different name than its property, and `obj.prop(...)` where the property returns a callable (still analysed as a call) are not modelled.
+- **Limitations**: `setattr`/`delattr` calls on instances, `type(obj).value`, a class patched through an untracked alias, an inherited `__getattribute__`, `__setattr__` or `__delattr__` from an unknown base, and a setter or deleter defined under a different name than its property are not modelled. Calls through a property value (`obj.prop(...)`) are modelled only for the narrow statically proven forms in §4.1.3.
+
+### 4.1.3 Callable Property Values (`obj.prop(...)`)
+
+`PropertyResolver.resolve_callable_return()` (`backend/app/analyzers/property_resolution.py`), `CallGraph` (`backend/app/analyzers/call_graph.py`) and `CostComposer` (`backend/app/analyzers/cost_composer.py`) perform a narrow two-stage resolution for `obj.prop(...)` without executing or mutating the AST:
+
+- **Stage 1 (Getter)**: `obj.prop` must resolve to an unambiguous, synchronous, non-generator built-in `@property` getter under the receiver and hierarchy rules of §4.1.1.
+- **Stage 2 (Returned callable)**: Every execution path in the getter's own body must terminate (`return` or `raise`), every `return` must supply a value, and all `return`s must resolve to the same unambiguous target among:
+  1. **Proven function reference**: a uniquely defined, unconditional, undecorated source function (module-level, enclosing function, or nested `def` inside the getter whose free-variable captures are proven), or a single unconditional local alias of one.
+  2. **Proven bound method**: `self.method`, `Helper().method`, `Helper.static_or_cls_method`, or canonical `super().method` when the receiver class is established, no subclass override can intercept the method (for non-exact receivers), no `__getattribute__` or class patching applies, and no instance attribute write (`_stored_names` / `_dynamic_state`) can shadow it.
+  3. **Supported lambda**: a single returned `lambda` without `yield` whose free-variable captures are all statically proven (unmodified `self` from the getter, proven source functions or classes, unshadowed built-ins, or single-bound literal constants).
+- **Cost & Evaluation Order**: Both the getter edge and the returned callable (or lambda evaluation) are recorded once in evaluation order (receiver, getter, call arguments, callable) and composed into the caller, including enclosing loop multipliers.
+- **Stays Unresolved**: Unproven or ambiguous receivers, subclass overrides, class/instance/global/nonlocal mutations, path-dependent or multi-target returns, dynamic factories, runtime callable objects, unprovable closure captures, and direct or mutual recursion cycles passing through callable properties remain unresolved (`PARTIAL` / `UNSUPPORTED`) rather than guessing or inferring an unsupported recurrence.
 
 ### 4.1.2 Dynamic Attribute Lookups (`__getattr__`, descriptors, literal `getattr`)
 
 The same `PropertyResolver` uses the receiver and hierarchy evidence of §4.1.1. Source paths: `backend/app/analyzers/property_resolution.py` and `call_graph.py`; tests: `backend/tests/test_dynamic_attribute_resolution.py`. Verified against `main` commit `9924215` plus the change for issue #288.
 
 - **`__getattr__`**: a read, or the lookup in `obj.name(...)`, adds an edge to `__getattr__` when no class in the complete hierarchy binds the name, `__init__` does not assign it, and no write could create it as an instance attribute. The call of the returned value stays unresolved. Receivers that cannot reach a `__getattr__` record nothing.
-- **Custom descriptors**: a class-body assignment `name = SourceClass(...)`, where `SourceClass` has `__get__`, runs that `__get__` on instance and class reads. A non-data descriptor stays unresolved (`instance_attribute`) if an instance attribute could shadow it. A data descriptor (`__set__` or `__delete__`) stays unresolved (`class_patched`) if something other than `self` writes the name.
+- **Custom descriptors**: a class-body assignment `name = SourceClass(...)`, `name = Alias(...)`, or `name = shared` (following a unique, unconditional, single-target local alias chain to a statically constructed `SourceClass` with no `__new__`, custom metaclass, or unknown class decorator), where `SourceClass` has `__get__`, runs that `__get__` on instance and class reads. A non-data descriptor stays unresolved (`instance_attribute`) if an instance attribute could shadow it. A data descriptor (`__set__` or `__delete__`) stays unresolved (`class_patched`) if something other than `self` writes the name.
 - **`getattr(obj, "literal")`**: when the lookup is proven, `getattr` costs O(1) and adds an edge to the getter, `__get__` or `__getattr__` it runs. `getattr(obj, "name")(...)` resolves to the method only when the name is one direct definition and is never written as an attribute.
 - **Stays unresolved**: non-literal names, a shadowed `getattr`, unproven or ambiguous receivers, a subclass override, decorated hooks, `__getattribute__`, and patched classes. Writing through `__dict__`, `__setattr__`, `vars(obj)` or `setattr` with a computed name anywhere in the module blocks the cases that instance attributes could shadow.
-- **Limitations**: decorator-style descriptors (`@MyDescriptor def name`), descriptors assigned through an alias (`value = shared`, `value = Alias()`), `__set__`/`__delete__` cost, and attributes written by code outside the submitted source are not modelled.
+- **Limitations**: decorator-style descriptors (`@MyDescriptor def name`), rebound/conditional/reflected/imported descriptor aliases, `__set__`/`__delete__` cost, and attributes written by code outside the submitted source are not modelled.
 
 ### 4.2 Built-in and Container Operation Sets
 
@@ -548,6 +560,30 @@ list index-based pop shifts differ from dictionary and set removal (average
 constant time under the usual hashing assumptions). The analyzer does not
 execute user code or constructors to establish a receiver.
 
+### 7.5 Operand-sized operations without a call
+
+Some syntax walks or copies its operands without calling anything. `OperationAnalyzer` records it with a symbolic operand size (`backend/app/analyzers/operand_costs.py`), and `CostComposer` turns the size into a bound:
+
+| Operation | Time | New space |
+|---|---|---|
+| `[*a, *b]`, `(*a, *b)`, `{*a, *b}` | O(n + m) | O(n + m) |
+| `s \| u`, `s ^ u` | O(n + m) | O(n + m) |
+| `s & u`, `s &= u` | O(min(n, m)) | O(min(n, m)) |
+| `s - u` | O(n) | O(n) |
+| `s \|= u`, `s ^= u` | O(m) | O(m) |
+| `s -= u` | O(m) | O(1) |
+| `a == b`, `a != b` on lists | O(min(n, m)) | O(1) |
+
+- **Evidence:** set operators and list equality are priced only when both operands are established as built-in sets or lists. Unpacking always iterates its operand, so it needs no type evidence. Hashing and comparing one element are unit cost.
+- **Sizes:** the same input always has the same size, so `[*a, *a]` is O(n). A fixed-size operand adds nothing. A local bound once is followed to the input it was built from.
+- **Symbols:** an input gets its own symbol where two inputs meet in one operation or where a loop repeats the operation. Otherwise the bound uses `n`, as sequential calls do. The evidence record names the input behind each symbol.
+- **Loops:** the cost is multiplied by every loop and comprehension clause that repeats the operation. In `res = [*res, x]` the copied list grows on each pass, so the loop is O(n²).
+- **Not priced:** dictionary unpacking and `dict | dict`, `frozenset` operands, comparisons other than list `==` and `!=`, starred assignment targets (`first, *rest = a`), and set operators or equality with an operand of unproven type.
+
+Regression tests: `test_operand_sized_operations.py`.
+
+---
+
 ## 8. Interprocedural Cost Composition
 
 `CostComposer` in `backend/app/analyzers/cost_composer.py` traverses the call graph in reverse topological order (callees before callers), composing function costs into caller frames:
@@ -869,12 +905,13 @@ Every technical claim in this document is verified against the upstream regressi
 | **AST Parsing Boundary** | `ast_parser.py` | `test_complexity_analyzer.py` | Rejection of syntax errors (`test_syntax_error_handling`), resource-bounded parsing. |
 | **Function Indexing** | `function_index.py` | `test_interprocedural.py` | Qualified names, shadowed variables (`test_shadowed_function_name`), module execution entrypoints (`test_top_level_executable_calling_function`). |
 | **Call Graph Resolution** | `call_graph.py` | `test_interprocedural.py` | Single call (`test_helper_called_once_linear`), mutual recursion (`test_mutual_recursion_cycle_detection`), unresolved external calls (`test_unresolved_external_call`). |
-| **Property Accessors** | `property_resolution.py`, `call_graph.py`, `cost_composer.py` | `test_property_receiver_resolution.py`, `test_property_accessor_costs.py` | Receiver proof, setter and deleter costs, augmented assignment, unresolved accesses. |
+| **Property Accessors** | `property_resolution.py`, `call_graph.py`, `cost_composer.py` | `test_property_receiver_resolution.py`, `test_property_accessor_costs.py`, `test_callable_property_resolution.py` | Receiver proof, setter and deleter costs, augmented assignment, unresolved accesses, two-stage callable property resolution. |
 | **Dynamic Attribute Lookups** | `property_resolution.py`, `call_graph.py`, `cost_composer.py` | `test_dynamic_attribute_resolution.py` | Fallback hook (`test_missing_attribute_runs_getattr`), descriptors (`test_non_data_descriptor_read_runs_get`), literal `getattr` (`test_literal_getattr_call_reaches_the_method`), no execution (`test_analysed_hooks_are_never_executed`). |
 | **Loop Progress Through Helpers** | `helper_progress.py`, `loop_analyzer.py`, `cost_evidence.py` | `test_loop_helper_progress.py` | Proven updates (`test_nonlocal_helper_that_divides_the_variable_is_logarithmic`), composition (`test_updates_in_one_direction_compose`), rejected updates (`test_unproven_updates_leave_the_loop_partial`), evidence (`test_evidence_names_the_helper_and_the_update`), no execution (`test_analysis_neither_runs_nor_changes_the_source`). |
 | **Loop Analysis** | `loop_analyzer.py` | `test_complexity_analyzer.py`, `test_recurrence_regression.py` | Linear loop (`test_single_loop_linear`), nested loops (`test_nested_loops_quadratic`), halving while (`test_halving_while_loop_logarithmic`), binary search (`test_binary_search`). |
 | **Recursion & Recurrence** | `recursion_analyzer.py`, `recurrence_solver.py` | `test_recurrence_regression.py`, `test_phase1a1_correctness.py` | Linear recursion (`test_linear_recursion`), exponential recursion (`test_exponential_recursion`), merge sort (`test_merge_sort_recurrence`), memoized recursion (`test_memoized_fibonacci_linear`). |
 | **Operation Modeling** | `operation_analyzer.py` | `test_complexity_analyzer.py`, `test_interprocedural.py` | Matrix space allocation (`test_matrix_space_allocation`), string accumulation diagnostics (`test_string_accumulation_triggers_diagnostic`). |
+| **Operand-Sized Operations** | `operand_costs.py`, `operation_analyzer.py`, `cost_composer.py` | `test_operand_sized_operations.py` | Reported cases (`test_reported_cases`), type evidence (`test_unproven_operands_are_not_priced`), loops (`test_loops_multiply_the_operation`), accumulators (`test_growing_accumulator`), symbolic arithmetic (`test_products_distribute_over_sums_and_keep_minimums`). |
 | **Class-Definition Execution** | `function_index.py`, `call_graph.py`, `loop_analyzer.py`, `cost_composer.py` | `test_class_body_module_execution.py` | Class attribute initializers, bases, keywords, decorators and nested classes composed into the enclosing scope (`test_class_attribute_initializer_is_a_module_call_site`); method bodies stay deferred (`test_method_body_is_not_charged_as_class_body_execution`); metaclass/decorator/`__init_subclass__` disclosure (`test_custom_metaclass_is_disclosed`). |
 | **Cost Composition** | `cost_composer.py` | `test_interprocedural.py` | Linear helper in linear loop (`test_helper_called_n_times_quadratic`), sequential helpers (`test_two_sequential_helpers`). |
 | **Scope Discovery** | `scope_discovery.py` | `test_scope_discovery.py` | Canonical ordering (`test_exactly_one_module_scope`), AST immutability (`test_ast_not_mutated_by_discovery`). |
