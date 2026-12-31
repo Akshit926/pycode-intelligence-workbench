@@ -275,7 +275,7 @@ If the loop calls a nested helper that rebinds a condition variable through `non
 
 ### 5.3 Finite async iteration
 
-For a direct call to a unique, visible, undecorated local async generator, the analyzer checks the entire body. It accepts a sequence of unconditional literal or bare yields, or one simple loop with one yield per item. The loop can iterate over a list or tuple of scalar literals or an unshadowed built-in `range` with fixed integer arguments and a nonzero step. A single positional literal argument can supply the sequence or the stop in `range(stop)`. One additional local generator may forward a proven source using `async for` and literal arguments.
+For a direct call to a unique, visible, undecorated local async generator, the analyzer checks the entire body. It accepts a sequence of unconditional literal or bare yields, one simple loop with one yield per item, or a straight-line sequence of such segments (literal yields and simple synchronous loops in any order), whose counts are summed. A filtered segment makes the total an upper bound, and any other statement in the sequence (branches, assignments, `while`, `return`, `async for`, awaited yields) leaves the source unresolved. The loop can iterate over a list or tuple of scalar literals or an unshadowed built-in `range` with fixed integer arguments and a nonzero step. A single positional literal argument can supply the sequence or the stop in `range(stop)`. One additional local generator may forward a proven source using `async for` and literal arguments.
 
 ```python
 async def source(stop):
