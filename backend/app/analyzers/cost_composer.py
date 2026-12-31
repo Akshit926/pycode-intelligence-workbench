@@ -793,6 +793,8 @@ class CostComposer:
         # Lambdas whose body does real work but is not invoked in a recognised
         # way: their cost is unknown, so report it instead of assuming it.
         for callback in op_report.deferred_callbacks:
+            if id(callback["node"]) in self.call_graph.invoked_property_lambdas:
+                continue
             work = self._callback_costly_work(callback)
             length_work, length_notes = self._callback_length_work(func_id, callback["node"])
             work = list(dict.fromkeys(work + length_work))
@@ -1248,6 +1250,17 @@ class CostComposer:
                     simul_heap = ComplexityClass.dominant_of(
                         simul_heap, callee_heap
                     )
+                elif site.property_lambda is not None:
+                    lam_op = self.operation_analyzer.analyze(
+                        site.property_lambda.lambda_node,
+                        eager_annotations=self.index.eager_annotations,
+                        module_tree=self.index.module_func.node if self.index.module_func else None,
+                    )
+                    if lam_op.space_complexity_from_allocations != "O(1)":
+                        simul_heap = ComplexityClass.dominant_of(
+                            simul_heap,
+                            ComplexityClass.from_big_o(lam_op.space_complexity_from_allocations),
+                        )
 
                 peak_live_heap_class = ComplexityClass.dominant_of(
                     peak_live_heap_class, simul_heap
@@ -1492,7 +1505,7 @@ class CostComposer:
             for site in self.call_graph.call_sites:
                 if site.caller_id == fid and site.callee_id in scc:
                     total_cycle_calls += 1
-                    if site.delegation is not None or site.property_access in ("setter", "deleter"):
+                    if site.delegation is not None or site.property_access is not None or site.via_property_callable:
                         has_unknown_transformation = True
                     if site.arg_classifications:
                         for ac in site.arg_classifications:
@@ -5077,6 +5090,12 @@ class CostComposer:
                 description += f"; eager call arguments add {arg_time.big_o} work"
             return combined, True, description
 
+        if site.property_lambda is not None:
+            lam_cost, lam_complete, lam_desc = self._resolve_property_lambda_cost(site)
+            if not lam_complete:
+                return lam_cost, False, lam_desc
+            return include_arguments(lam_cost, lam_desc)
+
         origin, _, sequence_cost, detail = self._sequence_operation(site)
         if origin is not None:
             description = f"Standard-library {origin}: {detail}"
@@ -5190,10 +5209,11 @@ class CostComposer:
                     description = f"Resolved to user function '{site.callee_name}'"
                 return include_arguments(resolved_cost, description)
 
-            if site.property_access:
+            if site.property_access or site.via_property_callable:
                 # No call expression carries the arguments, so no recurrence
-                # can bound a cycle through a property accessor.
-                reason = f"Recursion through property {site.property_access} '{site.callee_name}' is unresolved"
+                # can bound a cycle through a property accessor or callable.
+                kind_label = site.property_access or "callable"
+                reason = f"Recursion through property {kind_label} '{site.callee_name}' is unresolved"
                 return ComplexityClass.unknown(reason), False, reason
             return include_arguments(ComplexityClass.constant(), f"Self or mutual recursive call to '{site.callee_name}'")
 
@@ -5265,4 +5285,71 @@ class CostComposer:
             ComplexityClass.unknown(f"unresolved external call '{site.callee_name}'"),
             False,
             f"unresolved external call '{site.callee_name}' on line {site.lineno}",
+        )
+
+    def _resolve_property_lambda_cost(
+        self, site: CallSite
+    ) -> Tuple[ComplexityClass, bool, str]:
+        """Resolve the intrinsic cost of a statically proven lambda returned by a property."""
+        pl = site.property_lambda
+        assert pl is not None
+        if pl.unresolved_reason:
+            return ComplexityClass.unknown(pl.unresolved_reason), False, pl.unresolved_reason
+
+        lam = pl.lambda_node
+        module_tree = self.index.module_func.node if self.index.module_func else None
+        op_report = self.operation_analyzer.analyze(
+            lam,
+            eager_annotations=self.index.eager_annotations,
+            module_tree=module_tree,
+        )
+        if op_report.unresolved_slices:
+            reason = op_report.unresolved_slices[0].get("reason") or "unresolved slice in returned lambda"
+            return ComplexityClass.unknown(reason), False, reason
+        for cb in op_report.deferred_callbacks:
+            work = self._callback_costly_work(cb)
+            if work:
+                reason = f"deferred_callback in returned lambda ({', '.join(work)})"
+                return ComplexityClass.unknown(reason), False, reason
+        for cb in op_report.repeated_callbacks:
+            work = self._callback_costly_work(cb)
+            if work:
+                reason = f"callback_repetition in returned lambda ({', '.join(work)})"
+                return ComplexityClass.unknown(reason), False, reason
+
+        local_receivers = self._lambda_local_receivers(lam)
+        lam_cost = ComplexityClass.constant()
+
+        if op_report.has_sorting:
+            lam_cost = ComplexityClass.dominant_of(lam_cost, ComplexityClass.linearithmic())
+        if op_report.has_linear_search_in_loop or op_report.has_slice_in_loop or op_report.has_copy_in_loop or op_report.has_quadratic_insert:
+            lam_cost = ComplexityClass.dominant_of(lam_cost, ComplexityClass.linear())
+        if op_report.space_complexity_from_allocations in ("O(n)", "O(n²)"):
+            lam_cost = ComplexityClass.dominant_of(
+                lam_cost, ComplexityClass.from_big_o(op_report.space_complexity_from_allocations)
+            )
+        for op in op_report.operations:
+            op_c = op.get("cost")
+            if op_c and op_c not in ("O(1)", "unknown", "Unknown"):
+                lam_cost = ComplexityClass.dominant_of(lam_cost, ComplexityClass.from_big_o(op_c))
+
+        for node in iter_execution_nodes([lam.body]):
+            if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp)):
+                lam_cost = ComplexityClass.dominant_of(lam_cost, ComplexityClass.linear())
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+                cname = node.func.id
+                if cname == "len":
+                    len_cost, len_ok, len_reason = self._resolve_length_call_cost(
+                        pl.getter.func_id, node, getattr(node, "lineno", site.lineno), local_receivers
+                    )
+                    if not len_ok:
+                        return ComplexityClass.unknown(len_reason), False, len_reason
+                    lam_cost = ComplexityClass.dominant_of(lam_cost, len_cost)
+                elif cname in BUILTIN_COST_MODEL:
+                    lam_cost = ComplexityClass.dominant_of(lam_cost, BUILTIN_COST_MODEL[cname])
+
+        return (
+            lam_cost,
+            True,
+            f"Resolved to lambda returned by property '{pl.getter.name}' ({lam_cost.big_o})",
         )

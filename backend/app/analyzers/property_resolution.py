@@ -33,18 +33,28 @@ from dataclasses import dataclass
 from typing import Dict, FrozenSet, List, Optional, Set, Tuple
 
 from app.analyzers.function_index import (
+    BUILTIN_OPERATIONS,
     ClassInfo,
     FunctionIndex,
     FunctionInfo,
     bound_names,
     iter_binding_nodes,
+    iter_scope_nodes,
 )
 
 _MAX_HIERARCHY_DEPTH = 32
 _MAX_ANNOTATION_TEXT = 200
+_MAX_ALIAS_DEPTH = 16
 _DEF_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 # Methods whose first parameter is the class rather than an instance.
 _IMPLICIT_CLASS_FIRST_PARAMETER = frozenset({"__new__", "__init_subclass__", "__class_getitem__"})
+_SAFE_LAMBDA_BUILTINS = BUILTIN_OPERATIONS | frozenset({
+    "True", "False", "None", "isinstance", "issubclass", "getattr", "hasattr",
+    "callable", "Exception", "ValueError", "TypeError", "KeyError",
+    "IndexError", "AttributeError", "RuntimeError", "StopIteration", "slice",
+    "property", "object", "bytes", "bytearray", "frozenset", "complex",
+    "divmod", "pow", "bin", "hex", "oct", "ascii", "format",
+})
 
 UNRESOLVED_PREFIX = "unresolved_property"
 
@@ -103,6 +113,18 @@ class PropertyAccess:
 NO_ACCESSOR = PropertyAccess()
 
 
+@dataclass(frozen=True)
+class CallablePropertyReturn:
+    """Two-stage resolution of ``obj.prop(...)`` where ``prop`` returns a callable."""
+
+    getter: FunctionInfo
+    target_func: Optional[FunctionInfo] = None
+    target_lambda: Optional[ast.Lambda] = None
+    receiver_cls: Optional[ClassInfo] = None
+    receiver_exact: bool = False
+    self_name: Optional[str] = None
+
+
 def unresolved_reason_code(attr: str, code: str) -> str:
     """The ``CallSite.unresolved_reason`` recorded for an unprovable property access."""
     return f"{UNRESOLVED_PREFIX}:{attr}:{code}"
@@ -152,9 +174,12 @@ class PropertyResolver:
                 ):
                     self._accessor_names[decorator.attr].add(func.name)
         self._global_names: Set[str] = set()
+        self._mutated_globals: Set[str] = set()
         self._patched_names: Set[str] = set()
         self._patched_all = False
         self._scope_bindings: Dict[str, Dict[str, List[ast.AST]]] = {}
+        self._scope_decls_cache: Dict[str, Tuple[Set[str], Set[str]]] = {}
+        self._nonlocal_mutations_cache: Dict[str, Set[str]] = {}
         self._class_bindings: Dict[str, Dict[str, List[Tuple[ast.AST, bool]]]] = {}
         self._scope_alias_tables: Dict[
             str, Tuple[Dict[str, List[Tuple[ast.AST, bool]]], Set[str], Set[str]]
@@ -183,6 +208,13 @@ class PropertyResolver:
                     name
                     for name, bindings in table.items()
                     if any(self._descriptor_class(klass, node) for node, _ in bindings)
+                )
+        else:
+            self._scan_module()
+        for fn in index.functions.values():
+            if fn.func_id != "<module>":
+                self._mutated_globals.update(
+                    n for n in fn.shadowed_names if n not in fn.local_variables
                 )
 
     # ------------------------------------------------------------ public API
@@ -330,6 +362,706 @@ class PropertyResolver:
         if as_read or isinstance(node.ctx, ast.Load):
             return "getter"
         return "deleter" if isinstance(node.ctx, ast.Del) else "setter"
+
+    def resolve_on_receiver(
+        self,
+        cls: Optional[ClassInfo],
+        attr: str,
+        *,
+        exact: bool,
+        kind: str = "getter",
+    ) -> PropertyAccess:
+        """Resolve an attribute access on an already-established receiver class."""
+        if cls is None:
+            return NO_ACCESSOR
+        read = kind == "getter"
+        wrapped = read and attr in self._descriptor_names
+        named = wrapped or attr in self._accessor_names[kind]
+        if not named and not (read and self._getattr_classes):
+            return NO_ACCESSOR
+        if not named and not self._may_reach_getattr(cls, exact):
+            return NO_ACCESSOR
+        return self._resolve_member(cls, attr, kind, exact=exact, strict=named)
+
+    def resolve_callable_return(
+        self,
+        caller_id: str,
+        node: ast.Attribute,
+        shadowed: FrozenSet[str] = frozenset(),
+    ) -> Optional[CallablePropertyReturn]:
+        """Two-stage resolution for ``obj.prop(...)`` returning a proven callable."""
+        access = self.resolve(caller_id, node, shadowed, as_read=False)
+        getter = access.accessor
+        if (
+            getter is None
+            or getter.func_type != "property"
+            or not isinstance(getter.node, ast.FunctionDef)
+            or getter.is_generator
+            or getter.is_async
+            or getter.is_async_generator
+            or getter.has_unknown_decorator
+        ):
+            return None
+
+        if self.index.is_canonical_builtin_super_receiver(caller_id, node.value):
+            caller = self.index.functions.get(caller_id)
+            if caller is None or not caller.parent_scope_id:
+                return None
+            outer_cls = self.index.classes.get(caller.parent_scope_id)
+            if outer_cls is None:
+                return None
+            outer_exact = False
+        else:
+            receiver = self._receiver(caller_id, node.value, shadowed, frozenset())
+            if receiver.kind != "instance" or receiver.cls is None:
+                return None
+            outer_cls = receiver.cls
+            outer_exact = receiver.exact
+
+        if not self._definitely_terminates(getter.node.body):
+            return None
+        returns = [n for n in iter_scope_nodes(getter.node.body) if isinstance(n, ast.Return)]
+        if not returns or any(ret.value is None for ret in returns):
+            return None
+
+        positional = getter.node.args.posonlyargs + getter.node.args.args
+        self_name = positional[0].arg if positional else None
+        getter_globals, getter_nonlocals = self._scope_declarations(getter)
+        self_unmodified = (
+            self_name is not None
+            and self_name not in self._bindings(getter.func_id)
+            and self_name not in getter_globals
+            and self_name not in getter_nonlocals
+            and self_name not in self._enclosing_nonlocal_mutations(getter.func_id)
+        )
+        effective_self = self_name if self_unmodified else None
+
+        resolved_func: Optional[FunctionInfo] = None
+        resolved_lambda: Optional[ast.Lambda] = None
+        for ret in returns:
+            assert ret.value is not None
+            target_func, target_lambda = self._resolve_callable_expr(
+                getter,
+                ret.value,
+                outer_cls,
+                outer_exact,
+                effective_self,
+                frozenset(),
+            )
+            if target_func is None and target_lambda is None:
+                return None
+            if target_lambda is not None:
+                if len(returns) != 1 or resolved_func is not None:
+                    return None
+                resolved_lambda = target_lambda
+            else:
+                if resolved_lambda is not None:
+                    return None
+                if resolved_func is None:
+                    resolved_func = target_func
+                elif resolved_func.func_id != target_func.func_id:
+                    return None
+
+        return CallablePropertyReturn(
+            getter=getter,
+            target_func=resolved_func,
+            target_lambda=resolved_lambda,
+            receiver_cls=outer_cls,
+            receiver_exact=outer_exact,
+            self_name=effective_self,
+        )
+
+    def resolve_callable_return_on_receiver(
+        self,
+        cls: Optional[ClassInfo],
+        attr: str,
+        *,
+        exact: bool,
+    ) -> Optional[CallablePropertyReturn]:
+        """Two-stage resolution for ``self.attr(...)`` on an already-proven receiver."""
+        if cls is None:
+            return None
+        access = self.resolve_on_receiver(cls, attr, exact=exact, kind="getter")
+        getter = access.accessor
+        if (
+            getter is None
+            or getter.func_type != "property"
+            or not isinstance(getter.node, ast.FunctionDef)
+            or getter.is_generator
+            or getter.is_async
+            or getter.is_async_generator
+            or getter.has_unknown_decorator
+        ):
+            return None
+        if not self._definitely_terminates(getter.node.body):
+            return None
+        returns = [n for n in iter_scope_nodes(getter.node.body) if isinstance(n, ast.Return)]
+        if not returns or any(ret.value is None for ret in returns):
+            return None
+        positional = getter.node.args.posonlyargs + getter.node.args.args
+        self_name = positional[0].arg if positional else None
+        getter_globals, getter_nonlocals = self._scope_declarations(getter)
+        self_unmodified = (
+            self_name is not None
+            and self_name not in self._bindings(getter.func_id)
+            and self_name not in getter_globals
+            and self_name not in getter_nonlocals
+            and self_name not in self._enclosing_nonlocal_mutations(getter.func_id)
+        )
+        effective_self = self_name if self_unmodified else None
+        resolved_func: Optional[FunctionInfo] = None
+        resolved_lambda: Optional[ast.Lambda] = None
+        for ret in returns:
+            assert ret.value is not None
+            target_func, target_lambda = self._resolve_callable_expr(
+                getter, ret.value, cls, exact, effective_self, frozenset()
+            )
+            if target_func is None and target_lambda is None:
+                return None
+            if target_lambda is not None:
+                if len(returns) != 1 or resolved_func is not None:
+                    return None
+                resolved_lambda = target_lambda
+            else:
+                if resolved_lambda is not None:
+                    return None
+                if resolved_func is None:
+                    resolved_func = target_func
+                elif resolved_func.func_id != target_func.func_id:
+                    return None
+        return CallablePropertyReturn(
+            getter=getter,
+            target_func=resolved_func,
+            target_lambda=resolved_lambda,
+            receiver_cls=cls,
+            receiver_exact=exact,
+            self_name=effective_self,
+        )
+
+    @classmethod
+    def _definitely_terminates(cls, stmts: List[ast.stmt]) -> bool:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.Return, ast.Raise)):
+                return True
+            if isinstance(stmt, ast.If) and stmt.orelse:
+                if cls._definitely_terminates(stmt.body) and cls._definitely_terminates(stmt.orelse):
+                    return True
+        return False
+
+    def _scope_declarations(self, func: FunctionInfo) -> Tuple[Set[str], Set[str]]:
+        cached = self._scope_decls_cache.get(func.func_id)
+        if cached is not None:
+            return cached
+        globals_set: Set[str] = set()
+        nonlocals_set: Set[str] = set()
+        if isinstance(func.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for node in iter_scope_nodes(func.node.body):
+                if isinstance(node, ast.Global):
+                    globals_set.update(node.names)
+                elif isinstance(node, ast.Nonlocal):
+                    nonlocals_set.update(node.names)
+        result = (globals_set, nonlocals_set)
+        self._scope_decls_cache[func.func_id] = result
+        return result
+
+    def _enclosing_nonlocal_mutations(self, scope_id: str) -> Set[str]:
+        cached = self._nonlocal_mutations_cache.get(scope_id)
+        if cached is not None:
+            return cached
+        mutated: Set[str] = set()
+        if scope_id != "<module>":
+            owner = self.index.functions.get(scope_id)
+            if owner is not None and isinstance(owner.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for node in ast.walk(owner.node):
+                    if node is owner.node:
+                        continue
+                    if isinstance(node, ast.Nonlocal):
+                        mutated.update(node.names)
+        self._nonlocal_mutations_cache[scope_id] = mutated
+        return mutated
+
+    def _is_module_name_mutated(self, name: str) -> bool:
+        if (
+            self.index._has_module_wildcard_import
+            or self.index._has_dynamic_globals_mutation
+            or self.index._has_dynamic_sys_modules_mutation
+            or name in self.index.wildcard_uncertain_globals
+            or name in self.index._module_rebound_names
+            or name in self._mutated_globals
+            or name in self._global_names
+        ):
+            return True
+        if self.index.module_func is not None and name in self.index.module_func.local_variables:
+            return True
+        if any(c.parent_scope_id == "<module>" for c in self.index.name_to_classes.get(name, [])):
+            return True
+        return False
+
+    def resolve_proven_function(self, scope_id: str, name: str) -> Optional[FunctionInfo]:
+        """Resolve ``name`` from ``scope_id`` to one unambiguous, unmutated source function."""
+        curr_id: Optional[str] = scope_id
+        while curr_id is not None:
+            if curr_id.startswith("class:"):
+                cls_info = self.index.classes.get(curr_id)
+                curr_id = cls_info.parent_scope_id if cls_info else None
+                continue
+
+            if curr_id == "<module>":
+                if self._is_module_name_mutated(name):
+                    return None
+                candidates = [
+                    f
+                    for f in self.index.name_to_funcs.get(name, [])
+                    if f.parent_scope_id == "<module>"
+                ]
+                if len(candidates) != 1:
+                    return None
+                target = candidates[0]
+                if target.is_conditional or target.has_unknown_decorator:
+                    return None
+                return target
+
+            fn_info = self.index.functions.get(curr_id)
+            if fn_info is None or fn_info.has_wildcard_import:
+                return None
+            globals_set, nonlocals_set = self._scope_declarations(fn_info)
+            if name in globals_set:
+                curr_id = "<module>"
+                continue
+            if name in nonlocals_set:
+                return None
+            if any(
+                c.parent_scope_id == curr_id for c in self.index.name_to_classes.get(name, [])
+            ):
+                return None
+            if name in fn_info.parameters or name in fn_info.local_variables:
+                return None
+            if name in self._enclosing_nonlocal_mutations(curr_id):
+                return None
+
+            candidates = [
+                f
+                for f in self.index.functions.values()
+                if f.parent_scope_id == curr_id and f.name == name
+            ]
+            if candidates:
+                if len(candidates) != 1:
+                    return None
+                target = candidates[0]
+                if target.is_conditional or target.has_unknown_decorator:
+                    return None
+                bindings = self._bindings(curr_id).get(name, [])
+                if len(bindings) != 1 or bindings[0] is not target.node:
+                    return None
+                if not self._nested_function_captures_proven(target):
+                    return None
+                return target
+
+            curr_id = fn_info.parent_scope_id
+        return None
+
+    def resolve_proven_method_on_class(
+        self,
+        cls: ClassInfo,
+        attr: str,
+        *,
+        exact: bool,
+        kind: str = "instance",
+    ) -> Optional[FunctionInfo]:
+        """Resolve a statically proven method / staticmethod / classmethod on ``cls``."""
+        if (
+            self._patched_all
+            or attr in self._patched_names
+            or "__getattribute__" in self._patched_names
+            or self._dynamic_state
+            or attr in self._stored_names
+        ):
+            return None
+        if not exact and (
+            self._may_be_overridden(cls, attr)
+            or self._may_be_overridden(cls, "__getattribute__")
+        ):
+            return None
+        hierarchy, complete = self._hierarchy(cls)
+        if not exact and self._is_structural(hierarchy):
+            return None
+        for klass in hierarchy:
+            if self.index.has_dynamic_class_creation(klass) or klass.has_wildcard_import:
+                return None
+            if self._bindings_in_class(klass).get("__getattribute__"):
+                return None
+            bindings = self._bindings_in_class(klass).get(attr)
+            if not bindings:
+                continue
+            if len(bindings) != 1 or not bindings[0][1]:
+                return None
+            infos = self.index.class_methods.get((klass.class_id, attr), [])
+            if len(infos) != 1 or infos[0].node is not bindings[0][0]:
+                return None
+            target = infos[0]
+            if target.has_unknown_decorator or target.is_conditional or target.func_type == "property":
+                return None
+            if kind == "class" and target.func_type not in ("static_method", "class_method"):
+                return None
+            return target
+        if not complete:
+            return None
+        return None
+
+    def _is_proven_visible_class_name(self, scope_id: str, name: str) -> bool:
+        cls = self.index.resolve_visible_class(scope_id, name)
+        return cls is not None and not self.index.has_dynamic_class_creation(cls)
+
+    def _is_unshadowed_safe_builtin(self, scope_id: str, name: str) -> bool:
+        if name not in _SAFE_LAMBDA_BUILTINS:
+            return False
+        if f"builtins.{name}" in self.index.reassigned_origins:
+            return False
+        curr_id: Optional[str] = scope_id
+        while curr_id is not None:
+            if curr_id.startswith("class:"):
+                cls_info = self.index.classes.get(curr_id)
+                curr_id = cls_info.parent_scope_id if cls_info else None
+                continue
+            if curr_id == "<module>":
+                if self._is_module_name_mutated(name):
+                    return False
+                if name in self.index.name_to_funcs:
+                    if any(f.parent_scope_id == "<module>" for f in self.index.name_to_funcs[name]):
+                        return False
+                return True
+            fn_info = self.index.functions.get(curr_id)
+            if fn_info is None or fn_info.has_wildcard_import:
+                return False
+            if (
+                name in fn_info.local_variables
+                or name in fn_info.shadowed_names
+                or any(
+                    f.parent_scope_id == curr_id and f.name == name
+                    for f in self.index.functions.values()
+                )
+                or any(
+                    c.parent_scope_id == curr_id and c.name == name
+                    for c in self.index.classes.values()
+                )
+            ):
+                return False
+            curr_id = fn_info.parent_scope_id
+        return False
+
+    def _is_proven_constant_binding(self, scope_id: str, name: str) -> bool:
+        curr_id: Optional[str] = scope_id
+        while curr_id is not None:
+            if curr_id.startswith("class:"):
+                cls_info = self.index.classes.get(curr_id)
+                curr_id = cls_info.parent_scope_id if cls_info else None
+                continue
+            if curr_id == "<module>":
+                if (
+                    self.index._has_module_wildcard_import
+                    or self.index._has_dynamic_globals_mutation
+                    or self.index._has_dynamic_sys_modules_mutation
+                    or name in self.index.wildcard_uncertain_globals
+                    or name in self._mutated_globals
+                    or name in self._global_names
+                ):
+                    return False
+                bindings = self._bindings("<module>").get(name, [])
+                if len(bindings) != 1:
+                    return False
+                stmt = bindings[0]
+                if not any(s is stmt for s in self.index.module_statements):
+                    return False
+                if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                    return isinstance(stmt.value, ast.Constant)
+                if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+                    return isinstance(stmt.value, ast.Constant)
+                return False
+
+            fn_info = self.index.functions.get(curr_id)
+            if fn_info is None or fn_info.has_wildcard_import:
+                return False
+            globals_set, nonlocals_set = self._scope_declarations(fn_info)
+            if name in globals_set:
+                curr_id = "<module>"
+                continue
+            if name in nonlocals_set or name in fn_info.parameters:
+                return False
+            if name in self._enclosing_nonlocal_mutations(curr_id):
+                return False
+            bindings = self._bindings(curr_id).get(name, [])
+            if bindings:
+                if len(bindings) != 1:
+                    return False
+                stmt = bindings[0]
+                if not isinstance(fn_info.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    return False
+                if not any(s is stmt for s in fn_info.node.body):
+                    return False
+                if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                    return isinstance(stmt.value, ast.Constant)
+                if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+                    return isinstance(stmt.value, ast.Constant)
+                return False
+            curr_id = fn_info.parent_scope_id
+        return False
+
+    @staticmethod
+    def _lambda_param_names(lam: ast.Lambda) -> Set[str]:
+        names = {a.arg for a in lam.args.posonlyargs + lam.args.args + lam.args.kwonlyargs}
+        if lam.args.vararg is not None:
+            names.add(lam.args.vararg.arg)
+        if lam.args.kwarg is not None:
+            names.add(lam.args.kwarg.arg)
+        return names
+
+    @staticmethod
+    def _walrus_names_in_expr(expr: ast.AST) -> Set[str]:
+        names: Set[str] = set()
+        stack: List[ast.AST] = [expr]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, ast.Lambda):
+                for d in node.args.defaults + [kd for kd in node.args.kw_defaults if kd is not None]:
+                    stack.append(d)
+                continue
+            if isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name):
+                names.add(node.target.id)
+            stack.extend(ast.iter_child_nodes(node))
+        return names
+
+    @classmethod
+    def _collect_free_names_in_expr(cls, expr: ast.AST, initial_bound: FrozenSet[str]) -> Set[str]:
+        free: Set[str] = set()
+
+        def walk_target(target: ast.AST, bound: FrozenSet[str], added: Set[str]) -> None:
+            if isinstance(target, ast.Name):
+                if isinstance(target.ctx, ast.Store):
+                    added.add(target.id)
+            elif isinstance(target, ast.Starred):
+                walk_target(target.value, bound, added)
+            elif isinstance(target, (ast.Tuple, ast.List)):
+                for elt in target.elts:
+                    walk_target(elt, bound, added)
+            elif isinstance(target, ast.Attribute):
+                walk(target.value, bound)
+            elif isinstance(target, ast.Subscript):
+                walk(target.value, bound)
+                walk(target.slice, bound)
+
+        def walk(node: ast.AST, bound: FrozenSet[str]) -> None:
+            if isinstance(node, ast.Name):
+                if isinstance(node.ctx, ast.Load) and node.id not in bound:
+                    free.add(node.id)
+                return
+            if isinstance(node, ast.Lambda):
+                for d in node.args.defaults + [kd for kd in node.args.kw_defaults if kd is not None]:
+                    walk(d, bound)
+                inner_bound = bound | frozenset(cls._lambda_param_names(node) | cls._walrus_names_in_expr(node.body))
+                walk(node.body, inner_bound)
+                return
+            if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                comp_bound = set(bound)
+                for gen in node.generators:
+                    walk(gen.iter, frozenset(comp_bound))
+                    added: Set[str] = set()
+                    walk_target(gen.target, frozenset(comp_bound), added)
+                    comp_bound.update(added)
+                    frozen_comp = frozenset(comp_bound)
+                    for if_expr in gen.ifs:
+                        walk(if_expr, frozen_comp)
+                final_bound = frozenset(comp_bound)
+                if isinstance(node, ast.DictComp):
+                    walk(node.key, final_bound)
+                    walk(node.value, final_bound)
+                else:
+                    walk(node.elt, final_bound)
+                return
+            for child in ast.iter_child_nodes(node):
+                walk(child, bound)
+
+        walk(expr, initial_bound)
+        return free
+
+    def _is_proven_lambda_capture(
+        self,
+        getter: FunctionInfo,
+        name: str,
+        self_name: Optional[str],
+    ) -> bool:
+        if self_name is not None and name == self_name:
+            return True
+        if self.resolve_proven_function(getter.func_id, name) is not None:
+            return True
+        if self._is_proven_visible_class_name(getter.func_id, name):
+            return True
+        if self._is_unshadowed_safe_builtin(getter.func_id, name):
+            return True
+        if self._is_proven_constant_binding(getter.func_id, name):
+            return True
+        return False
+
+    def _nested_function_captures_proven(self, func: FunctionInfo) -> bool:
+        """Verify a returned nested ``def`` does not capture unproven enclosing variables."""
+        if not isinstance(func.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return False
+        globals_set, nonlocals_set = self._scope_declarations(func)
+        if nonlocals_set:
+            return False
+        nested_funcs = {
+            f.name
+            for f in self.index.functions.values()
+            if f.parent_scope_id == func.func_id
+        }
+        nested_classes = {
+            c.name
+            for c in self.index.classes.values()
+            if c.parent_scope_id == func.func_id
+        }
+        local_bound = frozenset(
+            set(func.parameters)
+            | func.local_variables
+            | nested_funcs
+            | nested_classes
+        )
+        parent_id = func.parent_scope_id or "<module>"
+        for node in iter_scope_nodes(func.node.body):
+            if isinstance(node, ast.Lambda):
+                for d in node.args.defaults + [kd for kd in node.args.kw_defaults if kd is not None]:
+                    free = self._collect_free_names_in_expr(d, local_bound)
+                    if not all(self._check_nested_capture_name(func, parent_id, n, globals_set) for n in free):
+                        return False
+                inner_bound = local_bound | frozenset(
+                    self._lambda_param_names(node) | self._walrus_names_in_expr(node.body)
+                )
+                free = self._collect_free_names_in_expr(node.body, inner_bound)
+                if not all(self._check_nested_capture_name(func, parent_id, n, globals_set) for n in free):
+                    return False
+                continue
+            if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                free = self._collect_free_names_in_expr(node, local_bound)
+                if not all(self._check_nested_capture_name(func, parent_id, n, globals_set) for n in free):
+                    return False
+                continue
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id not in local_bound:
+                if not self._check_nested_capture_name(func, parent_id, node.id, globals_set):
+                    return False
+        return True
+
+    def _check_nested_capture_name(
+        self,
+        func: FunctionInfo,
+        parent_id: str,
+        name: str,
+        globals_set: Set[str],
+    ) -> bool:
+        scope_id = "<module>" if name in globals_set else parent_id
+        if self.resolve_proven_function(scope_id, name) is not None:
+            return True
+        if self._is_proven_visible_class_name(scope_id, name):
+            return True
+        if self._is_unshadowed_safe_builtin(scope_id, name):
+            return True
+        if self._is_proven_constant_binding(scope_id, name):
+            return True
+        return False
+
+    def _resolve_callable_expr(
+        self,
+        getter: FunctionInfo,
+        expr: ast.expr,
+        outer_cls: ClassInfo,
+        outer_exact: bool,
+        self_name: Optional[str],
+        visiting_names: FrozenSet[str],
+    ) -> Tuple[Optional[FunctionInfo], Optional[ast.Lambda]]:
+        if isinstance(expr, ast.Name):
+            name = expr.id
+            if len(visiting_names) >= _MAX_ALIAS_DEPTH or name in visiting_names:
+                return None, None
+            getter_globals, getter_nonlocals = self._scope_declarations(getter)
+            if name in getter_nonlocals:
+                return None, None
+            if name not in getter_globals and (
+                name in getter.local_variables or name in self._bindings(getter.func_id)
+            ):
+                if name in getter.parameters or name in self._enclosing_nonlocal_mutations(getter.func_id):
+                    return None, None
+                bindings = self._bindings(getter.func_id).get(name, [])
+                if len(bindings) != 1:
+                    return None, None
+                binding = bindings[0]
+                if isinstance(binding, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    nested = [
+                        f
+                        for f in self.index.functions.values()
+                        if f.parent_scope_id == getter.func_id and f.node is binding
+                    ]
+                    if len(nested) != 1:
+                        return None, None
+                    target = nested[0]
+                    if (
+                        target.is_conditional
+                        or target.has_unknown_decorator
+                        or not self._nested_function_captures_proven(target)
+                    ):
+                        return None, None
+                    return target, None
+                if not any(s is binding for s in getter.node.body):
+                    return None, None
+                if (getattr(binding, "lineno", 0), getattr(binding, "col_offset", 0)) >= (
+                    getattr(expr, "lineno", 0),
+                    getattr(expr, "col_offset", 0),
+                ):
+                    return None, None
+                rhs: Optional[ast.expr] = None
+                if isinstance(binding, ast.Assign) and len(binding.targets) == 1 and isinstance(binding.targets[0], ast.Name):
+                    rhs = binding.value
+                elif isinstance(binding, ast.AnnAssign) and isinstance(binding.target, ast.Name) and binding.value is not None:
+                    rhs = binding.value
+                if rhs is None:
+                    return None, None
+                return self._resolve_callable_expr(
+                    getter, rhs, outer_cls, outer_exact, self_name, visiting_names | {name}
+                )
+            scope_id = "<module>" if name in getter_globals else (getter.parent_scope_id or "<module>")
+            target = self.resolve_proven_function(scope_id, name)
+            return (target, None) if target is not None else (None, None)
+
+        if isinstance(expr, ast.Attribute):
+            attr = expr.attr
+            if self.index.is_canonical_builtin_super_receiver(getter.func_id, expr.value):
+                if self._patched_all or attr in self._patched_names:
+                    return None, None
+                target = self.index._resolve_super_method(getter, attr)
+                return (target, None) if target is not None else (None, None)
+            if isinstance(expr.value, ast.Name) and self_name is not None and expr.value.id == self_name:
+                target = self.resolve_proven_method_on_class(
+                    outer_cls, attr, exact=outer_exact, kind="instance"
+                )
+                return (target, None) if target is not None else (None, None)
+            rec = self._receiver(getter.func_id, expr.value, frozenset(), frozenset())
+            if rec.kind == "unknown" or rec.cls is None:
+                return None, None
+            target = self.resolve_proven_method_on_class(
+                rec.cls, attr, exact=rec.exact, kind=rec.kind
+            )
+            return (target, None) if target is not None else (None, None)
+
+        if isinstance(expr, ast.Lambda):
+            for node in iter_scope_nodes([expr.body]):
+                if isinstance(node, (ast.Yield, ast.YieldFrom)):
+                    return None, None
+            bound = frozenset(self._lambda_param_names(expr) | self._walrus_names_in_expr(expr.body))
+            free_names = self._collect_free_names_in_expr(expr.body, bound)
+            if not all(
+                self._is_proven_lambda_capture(getter, fname, self_name)
+                for fname in free_names
+            ):
+                return None, None
+            return None, expr
+
+        return None, None
 
     # ------------------------------------------------- module-wide pre-scans
     def _scan_module(self) -> None:
