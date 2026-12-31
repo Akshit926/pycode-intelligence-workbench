@@ -836,3 +836,15 @@ When contributing new rules, adhere to the architectural layers:
 | New built-in or container cost | `backend/app/analyzers/cost_composer.py` | `backend/tests/test_interprocedural.py` |
 | New CFG branch or AST visitor | `backend/app/analyzers/cfg_builder.py` | `backend/tests/test_cfg_control_flow.py` |
 | New Halstead token categorization | `backend/app/analyzers/halstead_analyzer.py` | `backend/tests/test_halstead_metrics.py` |
+
+## Unequal divide-and-conquer (Akra-Bazzi)
+
+Recurrences `T(n) = T(b1 n) + T(b2 n) + ... + f(n)` with constant fractions `0 < bi < 1` are solved with the Akra-Bazzi theorem. `p` is the root of `sum bi^p = 1`, and for `f(n) = n^d log^k n` the bound is `n^p` when `p > d`, `n^d log^(k+1) n` when `p = d`, and `n^d log^k n` when `p < d`.
+
+It applies only when all of these are proven; otherwise the result is `UNSUPPORTED`:
+
+- The function has one parameter, and each call passes `n // m`, `k * n // m` or the `/` forms with `0 < k < m`, not all equal.
+- Every call runs on the same path, the parameter is never reassigned, and there is a base case such as `if n <= 1: return`.
+- The local work has no calls other than `range`, no conditional expressions or comprehensions, and builds no lists, sets, dicts or powers.
+
+Assumptions and limits: subproblem sizes are rounded by floor or ceiling, which does not change the bound. A bound that depends on local work known only as an upper bound is reported as `O`, not `Θ`. Multiple parameters, mutual recursion, fractions held in variables, `int(...)` wrappers and memoized or looped recursion are not handled by this path.
