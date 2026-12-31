@@ -245,6 +245,7 @@ Loop Structure
         ├── Halving: n //= 2, n >>= 1     --> O(log n) [Logarithmic]
         ├── Doubling: n *= 2, n <<= 1     --> O(log n) [Logarithmic]
         ├── Binary Search (mid + bounds) --> O(log n) [Logarithmic]
+        ├── Proven local helper update   --> O(log n) or O(n); Unknown when not proven
         └── Default linear condition      --> O(n) [Linear]
 ```
 
@@ -262,12 +263,26 @@ Loop Structure
 | Doubling `while` | `while i < n: i *= 2` (or `<<=`) | $O(\log n)$ | `test_recurrence_regression.py::test_doubling_while_loop_logarithmic` |
 | Binary Search | `while low <= high: mid = (low+high)//2; low = mid + 1` | $O(\log n)$ | `test_complexity_analyzer.py::test_binary_search` |
 | Update only in a nested scope | `while n > 1: def later(): nonlocal n; n //= 2` (or a class body) | $O(n)$ fallback; a halving/doubling bound needs an update in the loop's own scope | `test_while_bound_deferred_scopes.py` |
+| Update in a called local helper | `while n > 1: shrink()` where `shrink` runs `nonlocal n; n //= 2` | $O(\log n)$ or $O(n)$ when proven, otherwise `Unknown` (§5.1.1) | `test_loop_helper_progress.py` |
 
 Halving, doubling and binary-search detection only count updates that run in the loop's own scope. The scan uses `iter_scope_nodes()`, which skips the bodies of nested functions, lambdas and classes:
 - **Nested function bodies** are deferred until called.
 - **Class-body assignments** bind class attributes, not the loop variable.
 
-If the loop calls a nested helper that rebinds a condition variable through `nonlocal`/`global`, the loop keeps the conservative $O(n)$ fallback. Its reasoning then names the helper and says that interprocedural loop-bound effects are not modelled.
+#### 5.1.1 Progress through local helper calls
+
+When a loop calls a local helper that changes a condition variable through `nonlocal`/`global`, `HelperProgressResolver` in `backend/app/analyzers/helper_progress.py` tries to prove the bound. All of these must hold:
+
+- **Condition**: a comparison (`<`, `<=`, `>`, `>=`) between a plain variable and a number or an unchanged variable. It may be one part of an `and`.
+- **Same binding**: the helper's name reaches exactly one plain, undecorated `def`, and the variable it writes is the one the loop reads.
+- **Simple helper**: straight-line statements only, with no calls and no branches. Supported updates are `-=`, `+=`, `//=`, `/=`, `>>=`, `*=`, `<<=` with an integer literal, and the matching `n = n - 1` forms.
+- **Right direction**: every update that can run during the loop moves the variable towards the limit, and at least one runs on every iteration.
+- **Right side of zero**: division must end the loop at 0 (`n > 1`, not `n >= 0`), and multiplication needs a positive literal start.
+- **No hidden writers**: other calls in the loop are accepted only when the variable belongs to the function that runs the loop and every function that can write it passes the same checks. For a `global` variable the loop may call only such helpers.
+
+A division or multiplication on every iteration gives $O(\log n)$, otherwise a fixed step gives $O(n)$. The loop entry then has a `helper_updates` list (`helper`, `helper_line`, `update`, `update_line`, `every_iteration`), and the cost evidence names the helper and its update.
+
+If the proof fails, the loop's bound is `Unknown`, the scope is `PARTIAL`, and the reasoning gives the first condition that failed. The same applies when the loop never writes its counter itself and only calls helpers that update some other `nonlocal`/`global` name. Values returned by a helper (`n = half(n)`), helpers that call other helpers, and attribute counters (`self.n`) are not modelled. The proof assumes that the counter behaves like an ordinary number and that no other thread writes to it.
 
 ### 5.2 Break Statement Handling
 
@@ -819,6 +834,7 @@ Every technical claim in this document is verified against the upstream regressi
 | **Call Graph Resolution** | `call_graph.py` | `test_interprocedural.py` | Single call (`test_helper_called_once_linear`), mutual recursion (`test_mutual_recursion_cycle_detection`), unresolved external calls (`test_unresolved_external_call`). |
 | **Property Accessors** | `property_resolution.py`, `call_graph.py`, `cost_composer.py` | `test_property_receiver_resolution.py`, `test_property_accessor_costs.py` | Receiver proof, setter and deleter costs, augmented assignment, unresolved accesses. |
 | **Dynamic Attribute Lookups** | `property_resolution.py`, `call_graph.py`, `cost_composer.py` | `test_dynamic_attribute_resolution.py` | Fallback hook (`test_missing_attribute_runs_getattr`), descriptors (`test_non_data_descriptor_read_runs_get`), literal `getattr` (`test_literal_getattr_call_reaches_the_method`), no execution (`test_analysed_hooks_are_never_executed`). |
+| **Loop Progress Through Helpers** | `helper_progress.py`, `loop_analyzer.py`, `cost_evidence.py` | `test_loop_helper_progress.py` | Proven updates (`test_nonlocal_helper_that_divides_the_variable_is_logarithmic`), composition (`test_updates_in_one_direction_compose`), rejected updates (`test_unproven_updates_leave_the_loop_partial`), evidence (`test_evidence_names_the_helper_and_the_update`), no execution (`test_analysis_neither_runs_nor_changes_the_source`). |
 | **Loop Analysis** | `loop_analyzer.py` | `test_complexity_analyzer.py`, `test_recurrence_regression.py` | Linear loop (`test_single_loop_linear`), nested loops (`test_nested_loops_quadratic`), halving while (`test_halving_while_loop_logarithmic`), binary search (`test_binary_search`). |
 | **Recursion & Recurrence** | `recursion_analyzer.py`, `recurrence_solver.py` | `test_recurrence_regression.py`, `test_phase1a1_correctness.py` | Linear recursion (`test_linear_recursion`), exponential recursion (`test_exponential_recursion`), merge sort (`test_merge_sort_recurrence`), memoized recursion (`test_memoized_fibonacci_linear`). |
 | **Operation Modeling** | `operation_analyzer.py` | `test_complexity_analyzer.py`, `test_interprocedural.py` | Matrix space allocation (`test_matrix_space_allocation`), string accumulation diagnostics (`test_string_accumulation_triggers_diagnostic`). |
