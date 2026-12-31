@@ -87,6 +87,9 @@ class OperationReport:
         self.max_operation_cost: str = "O(1)"
         self.has_sorting: bool = False
         self.has_linear_search_in_loop: bool = False
+        # A membership test on a proven list or tuple at function scope
+        # (issue #345): one linear scan, charged as linear time.
+        self.has_linear_search: bool = False
         self.has_quadratic_insert: bool = False
         self.has_repeated_sort_in_loop: bool = False
         self.has_string_concat_in_loop: bool = False
@@ -464,6 +467,22 @@ def _is_constant_bounded_slice(slice_node: ast.Slice) -> bool:
     # Upward slice (or no step): bounded when it ends at a fixed index,
     # or starts at a fixed offset from the end.
     return (upper is not None and upper >= 0) or (lower is not None and lower < 0)
+
+
+def _membership_target_is_static(node: Optional[ast.AST]) -> bool:
+    """A list/tuple literal of constants: scanning it is O(1) (issue #345)."""
+    return isinstance(node, (ast.List, ast.Tuple)) and all(isinstance(e, ast.Constant) for e in node.elts)
+
+
+def _inside_deferred_or_comprehension(target: ast.AST, root: ast.AST) -> bool:
+    """True when ``target`` sits inside a lambda or comprehension under ``root``."""
+    for outer in ast.walk(root):
+        if outer is not target and isinstance(
+            outer, (ast.Lambda, ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp)
+        ):
+            if any(inner is target for inner in ast.walk(outer)):
+                return True
+    return False
 
 
 def _collect_target_names(target: ast.AST) -> Set[str]:
@@ -1646,6 +1665,7 @@ class OperationAnalyzer:
         module_tree = tree if isinstance(tree, ast.Module) else None
         for scope in scopes:
             part = self.analyze(scope, eager_annotations=eager, module_tree=module_tree, container_calls=container_calls)
+            merged.has_linear_search = merged.has_linear_search or part.has_linear_search
             merged.operations.extend(part.operations)
             merged.unresolved_slices.extend(part.unresolved_slices)
             merged.deferred_callbacks.extend(part.deferred_callbacks)
@@ -2283,6 +2303,11 @@ class OperationAnalyzer:
                                 "loop_depth": loop_depth,
                                 "basis": basis,
                             })
+                            if (not in_loop and comp_type in ("list", "tuple")
+                                    and not _membership_target_is_static(comparator)
+                                    and not _inside_deferred_or_comprehension(child, node)):
+                                # One scan of a proven list or tuple (issue #345).
+                                report.has_linear_search = True
                             if in_loop and is_list_or_unknown:
                                 report.has_linear_search_in_loop = True
                                 report.optimization_hints.append(
