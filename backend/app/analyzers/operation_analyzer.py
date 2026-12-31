@@ -121,6 +121,8 @@ class OperationReport:
         self.sized_operations: List[SizedOperation] = []
         self.detected_allocations: List[Dict[str, Any]] = []
         self.space_complexity_from_allocations: str = "O(1)"
+        # Size bound of every allocating expression of this scope.
+        self.allocation_bounds: Dict[ast.expr, str] = {}
         self.space_reasoning: List[str] = []
         self.optimization_hints: List[str] = []
         # Lambdas created in this scope whose body has cost-relevant work but
@@ -909,6 +911,29 @@ def _is_established_subscript_receiver(node: ast.AST, active: FrozenSet[str]) ->
     if isinstance(node, ast.Subscript):
         return _is_established_subscript_receiver(node.value, active)
     return False
+
+
+def comprehension_work(
+    node: ast.expr, shadowed_names: Set[str], comp_shadows: Dict[int, Set[str]]
+) -> Tuple[List[bool], bool]:
+    """Whether each clause has a fixed size, and whether an element does O(n) work.
+
+    An element that is itself a comprehension is not reported: it is a
+    comprehension of the same scope, so its own cost already covers it.
+    """
+    assert isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp))
+
+    def names(child: ast.AST) -> Set[str]:
+        return shadowed_names | comp_shadows.get(id(child), set())
+
+    fixed = [_classify_iterable_size(gen.iter, names(gen.iter)) == "constant" for gen in node.generators]
+    elements = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
+    linear_element = any(
+        _has_dynamic_inner_allocation(element, names(element))
+        for element in elements
+        if not isinstance(element, (ast.ListComp, ast.SetComp, ast.DictComp))
+    )
+    return fixed, linear_element
 
 
 def _is_proven_constant_element(elt: ast.AST, shadowed_names: Optional[Set[str]] = None) -> bool:
@@ -1914,6 +1939,7 @@ class OperationAnalyzer:
             merged.deferred_callbacks.extend(part.deferred_callbacks)
             merged.repeated_callbacks.extend(part.repeated_callbacks)
             merged.detected_allocations.extend(part.detected_allocations)
+            merged.allocation_bounds.update(part.allocation_bounds)
             merged.space_reasoning.extend(part.space_reasoning)
             merged.optimization_hints.extend(part.optimization_hints)
             for flag in ("has_sorting", "has_linear_search_in_loop", "has_quadratic_insert",
@@ -1970,6 +1996,11 @@ class OperationAnalyzer:
                     for gen in node.generators
                 )
                 is_matrix = has_dynamic_inner and not all_generators_constant
+                report.allocation_bounds[node] = (
+                    "O(n²)" if is_matrix
+                    else "O(1)" if all_generators_constant and element_is_constant
+                    else "O(n)"
+                )
 
                 if is_matrix:
                     report.detected_allocations.append({
@@ -2035,6 +2066,8 @@ class OperationAnalyzer:
                     is_list_mult = True
                     var_operand = ast.unparse(node.left) if hasattr(ast, "unparse") else "n"
 
+                if is_list_mult:
+                    report.allocation_bounds[node] = "O(n)"
                 if is_list_mult and report.space_complexity_from_allocations != "O(n²)":
                     report.detected_allocations.append({
                         "type": "Linear Array Allocation",
