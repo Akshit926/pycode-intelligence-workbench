@@ -181,7 +181,7 @@ If a local variable shares its name with an indexed function, the name is record
    - **External Function**: If unindexed and non-builtin, returns `unresolved_reason = "unresolved_external:{name}"`.
 2. **Method Calls (`ast.Attribute`)**:
    - **`self.method(...)` or `cls.method(...)`**: If caller is within a class scope (`parent_scope_id` starts with `"class:"`), resolves to matching method in the same class. If not found in the immediate class scope, returns `unresolved_reason = "unresolved_method:{attr_name}"`.
-   - **Canonical `super().method(...)`**: Resolved statically only for zero-argument `super().method(...)` inside non-static class methods when `super` is not shadowed or rebound and the single-inheritance ancestor chain to the defining method is statically established from the submitted AST (single-level or multi-level inheritance, without executing class bodies or importing modules). Calls remain explicitly unresolved (`unresolved_reason = "dynamic_dispatch:{attr_name}"`, and are not coerced into built-in container method models) when:
+   - **Canonical `super().method(...)`**: Resolved statically only for zero-argument `super().method(...)`, and the equivalent `super(CurrentClass, receiver).method(...)`, inside non-static class methods. In the explicit form, `CurrentClass` must denote the lexically enclosing class and `receiver` must be the method's first parameter, never rebound. Resolution applies when `super` is not shadowed or rebound and the single-inheritance ancestor chain to the defining method is statically established from the submitted AST (single-level or multi-level inheritance, without executing class bodies or importing modules). Calls remain explicitly unresolved (`unresolved_reason = "dynamic_dispatch:{attr_name}"`, and are not coerced into built-in container method models) when:
      - multiple inheritance is present anywhere in the class hierarchy (or on a subclass that can redirect cooperative `super()` dispatch);
      - any base in the chain is external/built-in/imported, dynamic, conditional, forward-referenced at the same lexical scope, or rebound/deleted (including tuple/list unpacking);
      - any class or resolved ancestor declares an unknown/custom metaclass (other than `type` / `abc.ABCMeta`) or `**kwargs` class keywords;
@@ -275,7 +275,7 @@ If the loop calls a nested helper that rebinds a condition variable through `non
 
 ### 5.3 Finite async iteration
 
-For a direct call to a unique, visible, undecorated local async generator, the analyzer checks the entire body. It accepts a sequence of unconditional literal or bare yields, or one simple loop with one yield per item. The loop can iterate over a list or tuple of scalar literals or an unshadowed built-in `range` with fixed integer arguments and a nonzero step. A single positional literal argument can supply the sequence or the stop in `range(stop)`. One additional local generator may forward a proven source using `async for` and literal arguments.
+For a direct call to a unique, visible, undecorated local async generator, the analyzer checks the entire body. It accepts a sequence of unconditional literal or bare yields, one simple loop with one yield per item, or a straight-line sequence of such segments (literal yields and simple synchronous loops in any order), whose counts are summed. A filtered segment makes the total an upper bound, and any other statement in the sequence (branches, assignments, `while`, `return`, `async for`, awaited yields) leaves the source unresolved. The loop can iterate over a list or tuple of scalar literals or an unshadowed built-in `range` with fixed integer arguments and a nonzero step. A single positional literal argument can supply the sequence or the stop in `range(stop)`. One additional local generator may forward a proven source using `async for` and literal arguments.
 
 ```python
 async def source(stop):
@@ -858,3 +858,15 @@ When contributing new rules, adhere to the architectural layers:
 | New built-in or container cost | `backend/app/analyzers/cost_composer.py` | `backend/tests/test_interprocedural.py` |
 | New CFG branch or AST visitor | `backend/app/analyzers/cfg_builder.py` | `backend/tests/test_cfg_control_flow.py` |
 | New Halstead token categorization | `backend/app/analyzers/halstead_analyzer.py` | `backend/tests/test_halstead_metrics.py` |
+
+## Unequal divide-and-conquer (Akra-Bazzi)
+
+Recurrences `T(n) = T(b1 n) + T(b2 n) + ... + f(n)` with constant fractions `0 < bi < 1` are solved with the Akra-Bazzi theorem. `p` is the root of `sum bi^p = 1`, and for `f(n) = n^d log^k n` the bound is `n^p` when `p > d`, `n^d log^(k+1) n` when `p = d`, and `n^d log^k n` when `p < d`.
+
+It applies only when all of these are proven; otherwise the result is `UNSUPPORTED`:
+
+- The function has one parameter, and each call passes `n // m`, `k * n // m` or the `/` forms with `0 < k < m`, not all equal.
+- Every call runs on the same path, the parameter is never reassigned, and there is a base case such as `if n <= 1: return`.
+- The local work has no calls other than `range`, no conditional expressions or comprehensions, and builds no lists, sets, dicts or powers.
+
+Assumptions and limits: subproblem sizes are rounded by floor or ceiling, which does not change the bound. A bound that depends on local work known only as an upper bound is reported as `O`, not `Θ`. Multiple parameters, mutual recursion, fractions held in variables, `int(...)` wrappers and memoized or looped recursion are not handled by this path.
