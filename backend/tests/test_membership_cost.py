@@ -28,7 +28,7 @@ def _analyze(body: str):
         "found = n in a\nreturn found",
         "if n in a:\n    return 1\nreturn 0",
         "b = [n, n + 1]\nreturn n in b",
-        "b = list(a)\nreturn n in b",
+        "b = a\nreturn n in b",
     ],
 )
 def test_list_or_tuple_membership_is_linear(body):
