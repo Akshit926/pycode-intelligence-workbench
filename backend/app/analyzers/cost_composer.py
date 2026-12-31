@@ -790,6 +790,25 @@ class CostComposer:
             cost.analysis_complete = False
             cost.analysis_status = "PARTIAL"
 
+        # Untyped/dynamic loop accumulators (issue #176): when an accumulator
+        # uses repeated '+' / '+=' in a non-constant loop without an
+        # established type, immutable string concatenation cannot be proven or
+        # ruled out, so keep the proven loop cost in known_time_complexity and
+        # mark the scope PARTIAL.
+        for acc in op_report.unresolved_loop_accumulators:
+            cost.unresolved_costs.append({
+                "operation": "loop_accumulator_add",
+                "line": acc["line"],
+                "context": "loop",
+                "loop_depth": acc["loop_depth"],
+                "reason": acc["reason"],
+            })
+            cost.limitations.append(acc["reason"])
+            cost.confidence = "LOW"
+            cost.cost_model_complete = False
+            cost.analysis_complete = False
+            cost.analysis_status = "PARTIAL"
+
         # Lambdas whose body does real work but is not invoked in a recognised
         # way: their cost is unknown, so report it instead of assuming it.
         for callback in op_report.deferred_callbacks:
@@ -1630,6 +1649,88 @@ class CostComposer:
                         max_combined = ComplexityClass.dominant_of(max_combined, ComplexityClass.polynomial(2.0))
                     cost.detected_patterns.append("List insert(0, ...) inside loop (O(n²))" if has_sync_loop else "List insert(0, ...) inside loop")
             reasoning_additions: List[str] = []
+            if op_report is not None and (op_report.string_concat_in_loops or op_report.has_string_concat_in_loop):
+                loop_by_line: Dict[int, LoopInfo] = {}
+
+                def _index_loops(items: List[LoopInfo]) -> None:
+                    for item in items:
+                        loop_by_line[item.lineno] = item
+                        if item.children:
+                            _index_loops(item.children)
+
+                _index_loops(loops)
+
+                def _loop_class(item: LoopInfo) -> Optional[ComplexityClass]:
+                    if item.loop_type == "async_for":
+                        if item.async_bound is None:
+                            return None
+                        return ComplexityClass.constant()
+                    return ComplexityClass.from_big_o(
+                        item.complexity_class,
+                        is_tight=not item.has_break,
+                    )
+
+                if op_report.string_concat_in_loops:
+                    for entry in op_report.string_concat_in_loops:
+                        growing_infos = [
+                            loop_by_line[ln]
+                            for ln in entry.get("growing_loop_lines", [])
+                            if ln in loop_by_line
+                        ]
+                        outer_infos = [
+                            loop_by_line[ln]
+                            for ln in entry.get("outer_loop_lines", [])
+                            if ln in loop_by_line
+                        ]
+                        if any(
+                            info.loop_type == "async_for" and info.async_bound is None
+                            for info in growing_infos + outer_infos
+                        ):
+                            pattern = "Repeated string concatenation inside async loop"
+                            if pattern not in cost.detected_patterns:
+                                cost.detected_patterns.append(pattern)
+                            continue
+                        grow_bound = ComplexityClass.constant()
+                        for info in growing_infos:
+                            cls = _loop_class(info)
+                            if cls is not None:
+                                grow_bound = ComplexityClass.multiply(grow_bound, cls)
+                        if grow_bound.category == "constant":
+                            continue
+                        outer_bound = ComplexityClass.constant()
+                        for info in outer_infos:
+                            cls = _loop_class(info)
+                            if cls is not None:
+                                outer_bound = ComplexityClass.multiply(outer_bound, cls)
+                        # Cumulative prefix copying across G iterations is
+                        # sum_{k=1}^{G} O(k) = O(G²), scaled by any enclosing
+                        # loops that reset the accumulator.
+                        concat_cost = ComplexityClass.multiply(
+                            outer_bound,
+                            ComplexityClass.multiply(grow_bound, grow_bound),
+                        )
+                        if any(info.has_break for info in growing_infos + outer_infos) or not base_class.is_tight:
+                            concat_cost.is_tight = False
+                        max_combined = ComplexityClass.dominant_of(max_combined, concat_cost)
+                        pattern = f"Repeated string concatenation inside loop ({concat_cost.big_o})"
+                        if pattern not in cost.detected_patterns:
+                            cost.detected_patterns.append(pattern)
+                        target_name = entry.get("target") or "accumulator"
+                        reasoning_additions.append(
+                            f"Repeated immutable string concatenation of '{target_name}' on line {entry['line']} "
+                            f"copies the growing prefix on each iteration, scaling total time to {concat_cost.big_o} "
+                            "under bounded-fragment growth."
+                        )
+                elif has_sync_loop and base_class.category != "constant":
+                    concat_cost = ComplexityClass.multiply(base_class, base_class)
+                    max_combined = ComplexityClass.dominant_of(max_combined, concat_cost)
+                    pattern = f"Repeated string concatenation inside loop ({concat_cost.big_o})"
+                    if pattern not in cost.detected_patterns:
+                        cost.detected_patterns.append(pattern)
+                    reasoning_additions.append(
+                        f"Repeated immutable string concatenation inside a loop copies the growing prefix on each "
+                        f"iteration, scaling total time to {concat_cost.big_o} under bounded-fragment growth."
+                    )
             string_loop_bounds: Optional[Dict[Tuple[str, int], ComplexityClass]] = None
             for site in self.call_graph.call_sites:
                 if site.caller_id == func_id and site.is_in_loop:
