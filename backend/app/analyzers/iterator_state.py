@@ -54,7 +54,6 @@ def _literal(node: ast.AST) -> bool:
 def _plain_signature(
     fn: ast.FunctionDef,
     *,
-    eager_annotations: bool,
     allow_literal_defaults: bool = False,
 ) -> bool:
     """Accept only simple method signatures without executable expressions."""
@@ -78,30 +77,29 @@ def _plain_signature(
         if not all(_literal(default) for default in defaults):
             return False
 
-    # Without postponed annotations, annotations execute when the method
-    # is defined. Reject them rather than assuming they are harmless.
-    if eager_annotations:
-        annotations = [
-            arg.annotation
-            for arg in (
-                args.posonlyargs
-                + args.args
-                + args.kwonlyargs
-            )
-            if arg.annotation is not None
-        ]
+    # Reject annotations regardless of evaluation semantics. They may
+    # contain executable code, and the recognizer never evaluates them.
+    annotations = [
+        arg.annotation
+        for arg in (
+            args.posonlyargs
+            + args.args
+            + args.kwonlyargs
+        )
+        if arg.annotation is not None
+    ]
 
-        if args.vararg and args.vararg.annotation:
-            annotations.append(args.vararg.annotation)
+    if args.vararg and args.vararg.annotation:
+        annotations.append(args.vararg.annotation)
 
-        if args.kwarg and args.kwarg.annotation:
-            annotations.append(args.kwarg.annotation)
+    if args.kwarg and args.kwarg.annotation:
+        annotations.append(args.kwarg.annotation)
 
-        if fn.returns is not None:
-            annotations.append(fn.returns)
+    if fn.returns is not None:
+        annotations.append(fn.returns)
 
-        if annotations:
-            return False
+    if annotations:
+        return False
 
     return True
 
@@ -156,7 +154,6 @@ class IteratorRecognizer:
                     or stmt.decorator_list
                     or not _plain_signature(
                         stmt,
-                        eager_annotations=self.index.eager_annotations,
                         allow_literal_defaults=stmt.name == "__init__",
                     )):
                 return None
