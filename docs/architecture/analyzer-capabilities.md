@@ -517,6 +517,30 @@ list index-based pop shifts differ from dictionary and set removal (average
 constant time under the usual hashing assumptions). The analyzer does not
 execute user code or constructors to establish a receiver.
 
+### 7.5 Operand-sized operations without a call
+
+Some syntax walks or copies its operands without calling anything. `OperationAnalyzer` records it with a symbolic operand size (`backend/app/analyzers/operand_costs.py`), and `CostComposer` turns the size into a bound:
+
+| Operation | Time | New space |
+|---|---|---|
+| `[*a, *b]`, `(*a, *b)`, `{*a, *b}` | O(n + m) | O(n + m) |
+| `s \| u`, `s ^ u` | O(n + m) | O(n + m) |
+| `s & u`, `s &= u` | O(min(n, m)) | O(min(n, m)) |
+| `s - u` | O(n) | O(n) |
+| `s \|= u`, `s ^= u` | O(m) | O(m) |
+| `s -= u` | O(m) | O(1) |
+| `a == b`, `a != b` on lists | O(min(n, m)) | O(1) |
+
+- **Evidence:** set operators and list equality are priced only when both operands are established as built-in sets or lists. Unpacking always iterates its operand, so it needs no type evidence. Hashing and comparing one element are unit cost.
+- **Sizes:** the same input always has the same size, so `[*a, *a]` is O(n). A fixed-size operand adds nothing. A local bound once is followed to the input it was built from.
+- **Symbols:** an input gets its own symbol where two inputs meet in one operation or where a loop repeats the operation. Otherwise the bound uses `n`, as sequential calls do. The evidence record names the input behind each symbol.
+- **Loops:** the cost is multiplied by every loop and comprehension clause that repeats the operation. In `res = [*res, x]` the copied list grows on each pass, so the loop is O(n²).
+- **Not priced:** dictionary unpacking and `dict | dict`, `frozenset` operands, comparisons other than list `==` and `!=`, starred assignment targets (`first, *rest = a`), and set operators or equality with an operand of unproven type.
+
+Regression tests: `test_operand_sized_operations.py`.
+
+---
+
 ## 8. Interprocedural Cost Composition
 
 `CostComposer` in `backend/app/analyzers/cost_composer.py` traverses the call graph in reverse topological order (callees before callers), composing function costs into caller frames:
@@ -837,6 +861,7 @@ Every technical claim in this document is verified against the upstream regressi
 | **Loop Analysis** | `loop_analyzer.py` | `test_complexity_analyzer.py`, `test_recurrence_regression.py` | Linear loop (`test_single_loop_linear`), nested loops (`test_nested_loops_quadratic`), halving while (`test_halving_while_loop_logarithmic`), binary search (`test_binary_search`). |
 | **Recursion & Recurrence** | `recursion_analyzer.py`, `recurrence_solver.py` | `test_recurrence_regression.py`, `test_phase1a1_correctness.py` | Linear recursion (`test_linear_recursion`), exponential recursion (`test_exponential_recursion`), merge sort (`test_merge_sort_recurrence`), memoized recursion (`test_memoized_fibonacci_linear`). |
 | **Operation Modeling** | `operation_analyzer.py` | `test_complexity_analyzer.py`, `test_interprocedural.py` | Matrix space allocation (`test_matrix_space_allocation`), string accumulation diagnostics (`test_string_accumulation_triggers_diagnostic`). |
+| **Operand-Sized Operations** | `operand_costs.py`, `operation_analyzer.py`, `cost_composer.py` | `test_operand_sized_operations.py` | Reported cases (`test_reported_cases`), type evidence (`test_unproven_operands_are_not_priced`), loops (`test_loops_multiply_the_operation`), accumulators (`test_growing_accumulator`), symbolic arithmetic (`test_products_distribute_over_sums_and_keep_minimums`). |
 | **Class-Definition Execution** | `function_index.py`, `call_graph.py`, `loop_analyzer.py`, `cost_composer.py` | `test_class_body_module_execution.py` | Class attribute initializers, bases, keywords, decorators and nested classes composed into the enclosing scope (`test_class_attribute_initializer_is_a_module_call_site`); method bodies stay deferred (`test_method_body_is_not_charged_as_class_body_execution`); metaclass/decorator/`__init_subclass__` disclosure (`test_custom_metaclass_is_disclosed`). |
 | **Cost Composition** | `cost_composer.py` | `test_interprocedural.py` | Linear helper in linear loop (`test_helper_called_n_times_quadratic`), sequential helpers (`test_two_sequential_helpers`). |
 | **Scope Discovery** | `scope_discovery.py` | `test_scope_discovery.py` | Canonical ordering (`test_exactly_one_module_scope`), AST immutability (`test_ast_not_mutated_by_discovery`). |

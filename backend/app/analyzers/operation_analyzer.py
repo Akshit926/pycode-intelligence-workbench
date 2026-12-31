@@ -13,6 +13,17 @@ from app.analyzers.function_index import (
     iter_scope_nodes,
 )
 from app.analyzers.generator_delegation import fixed_range_count
+from app.analyzers.operand_costs import (
+    CONSTANT_SIZE,
+    LIST_EQUALITY,
+    SET_OPERATOR,
+    SET_OPERATORS,
+    UNPACKING,
+    OperandSizer,
+    SizedOperation,
+    combine,
+    operator_costs,
+)
 
 Walker = Callable[..., Iterator[ast.AST]]
 
@@ -100,6 +111,9 @@ class OperationReport:
         # and the loop multiplier composes only the proven per-iteration
         # work.
         self.unresolved_slices: List[Dict[str, Any]] = []
+        # Unpacking, set operators and list equality (issue #346), priced by
+        # cost composition from the size of their operands.
+        self.sized_operations: List[SizedOperation] = []
         self.detected_allocations: List[Dict[str, Any]] = []
         self.space_complexity_from_allocations: str = "O(1)"
         self.space_reasoning: List[str] = []
@@ -229,6 +243,8 @@ class LocalTypeInference:
                     return "int"
                 if left_t in ("int", "float") and right_t in ("int", "float"):
                     return "float"
+            if type(node.op) in SET_OPERATORS and left_t == right_t == "set":
+                return "set"
             if isinstance(node.op, ast.Mult):
                 # Sequence repetition keeps the built-in sequence type:
                 # ``[0] * n`` is a list however large ``n`` is. An
@@ -1217,6 +1233,40 @@ def _bindings_prove_container_type(
     return proven
 
 
+def _in_place_container_evidence(
+    scope: Optional[ast.AST], name: str, env: Dict[str, str], shadowed_names: Set[str]
+) -> Optional[str]:
+    """Container type of a name that in-place operators update but never replace.
+
+    ``s |= u`` binds ``s`` again, which withdraws its annotation evidence, yet
+    the built-in operator returns the same set. A set operator counts only with
+    a proven set on the right: anything else could answer through ``__ror__``.
+    """
+    declared = _declared_container_annotation(scope, name, shadowed_names)
+    kind = declared or env.get(name)
+    if scope is None or kind not in ("list", "set"):
+        return None
+    proven = _is_scope_parameter(scope, name) and declared == kind
+    for node in iter_binding_nodes(_annotation_scope_statements(scope)):
+        if isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names:
+            return None
+        if name not in bound_names(node):
+            continue
+        if isinstance(node, ast.AugAssign):
+            if kind == "list" and isinstance(node.op, (ast.Add, ast.Mult)):
+                continue
+            if (
+                kind == "set" and type(node.op) in SET_OPERATORS
+                and builtin_container_evidence(node.value, env, scope, shadowed_names)[0] == "set"
+            ):
+                continue
+            return None
+        if not _binding_preserves_container_type(node, name, kind, shadowed_names):
+            return None
+        proven = True
+    return kind if proven else None
+
+
 def _annotated_container_type(
     scope: Optional[ast.AST], name: str, shadowed_names: Set[str]
 ) -> Optional[str]:
@@ -1341,6 +1391,12 @@ def builtin_container_evidence(
     if isinstance(receiver, (ast.Set, ast.SetComp)):
         return "set", _fixed_size_literal(receiver)
     if isinstance(receiver, ast.BinOp):
+        if type(receiver.op) in SET_OPERATORS:
+            # Built-in set operators return a new set.
+            operands = (receiver.left, receiver.right)
+            if all(builtin_container_evidence(o, env, scope, shadowed_names)[0] == "set" for o in operands):
+                return "set", False
+            return None, False
         if isinstance(receiver.op, ast.Mult):
             for a, b in ((receiver.left, receiver.right), (receiver.right, receiver.left)):
                 if isinstance(a, (ast.List, ast.ListComp)):
@@ -1397,6 +1453,178 @@ def proven_list_evidence(
     return kind == "list"
 
 
+def _find_typing_imports(module_tree: ast.Module) -> Set[str]:
+    """``List`` and ``Set`` when their only binding is ``from typing import ...``."""
+    imported = {
+        alias.name
+        for node in module_tree.body
+        if isinstance(node, ast.ImportFrom) and node.module == "typing" and node.level == 0
+        for alias in node.names
+        if alias.name in ("List", "Set") and alias.asname in (None, alias.name)
+    }
+    if not imported:
+        return imported
+    bindings: Dict[str, int] = {}
+    for node in ast.walk(module_tree):
+        names = [node.arg] if isinstance(node, ast.arg) else list(bound_names(node))
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            names.append(node.name)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            names.append(node.id)
+        for name in set(names) & imported:
+            bindings[name] = bindings.get(name, 0) + 1
+    return {name for name in imported if bindings.get(name, 0) == 1}
+
+
+class _ScopeBindings:
+    """Bindings of one scope indexed by name, so each lookup is not a rescan."""
+
+    def __init__(self, scope: Optional[ast.AST]):
+        self._scope = scope
+        self._bindings: Dict[str, List[ast.AST]] = {}
+        self._growing: Set[str] = set()
+        self._escaping: Set[str] = set()
+        self.annotated: Set[str] = set()
+        if scope is None:
+            return
+        if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            arguments = scope.args
+            self.annotated.update(
+                arg.arg for arg in [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]
+                if arg.annotation is not None
+            )
+        for node in iter_scope_nodes(_annotation_scope_statements(scope)):
+            names = set(bound_names(node))
+            if isinstance(node, (ast.Global, ast.Nonlocal)):
+                names.update(node.names)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                names.add(node.name)
+            for name in names:
+                self._bindings.setdefault(name, []).append(node)
+                if isinstance(node, ast.AnnAssign):
+                    self.annotated.add(name)
+            if (
+                isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+                and node.attr not in _NON_GROWING_CONTAINER_METHODS
+            ):
+                self._growing.add(node.value.id)
+            if not self._only_reads(node):
+                self._escaping.update(
+                    child.id for child in ast.iter_child_nodes(node)
+                    if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load)
+                )
+
+    @staticmethod
+    def _only_reads(node: ast.AST) -> bool:
+        """True when using a container directly in ``node`` cannot make it grow."""
+        if isinstance(node, ast.Subscript):
+            return isinstance(node.ctx, ast.Load)
+        if isinstance(node, ast.Call):
+            return isinstance(node.func, ast.Name) and node.func.id == "len"
+        return isinstance(node, (ast.Attribute, ast.Starred, ast.Compare, ast.BinOp, ast.Return))
+
+    def is_fixed_size(self, name: str) -> bool:
+        """True for a local bound only to fixed-size literals that nothing can grow."""
+        bindings = self._bindings.get(name, [])
+        return (
+            bool(bindings)
+            and name not in self._growing
+            and name not in self._escaping
+            and not _is_scope_parameter(self._scope, name)
+            and all(
+                isinstance(node, (ast.Assign, ast.AnnAssign)) and _fixed_size_literal(node.value)
+                for node in bindings
+            )
+        )
+
+    def single_value(self, name: str) -> Optional[ast.AST]:
+        """The value of a local that is bound once and never grows, else None."""
+        bindings = self._bindings.get(name, [])
+        if name in self._growing or len(bindings) != 1 or _is_scope_parameter(self._scope, name):
+            return None
+        node = bindings[0]
+        if isinstance(node, ast.AnnAssign):
+            return node.value
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            return node.value
+        return None
+
+
+def _reads_accumulator(node: ast.AST, name: str) -> bool:
+    """True when a growing display or union includes the name it is assigned to."""
+    if isinstance(node, ast.BinOp):
+        if not isinstance(node.op, (ast.BitOr, ast.BitXor)):
+            return False
+        return any(
+            _reads_accumulator(operand, name) or (isinstance(operand, ast.Name) and operand.id == name)
+            for operand in (node.left, node.right)
+        )
+    return any(
+        isinstance(element, ast.Starred) and isinstance(element.value, ast.Name) and element.value.id == name
+        for element in getattr(node, "elts", [])
+    )
+
+
+def _enclosing_iterations(node: ast.AST, parents: Dict[int, ast.AST]) -> Tuple[ast.AST, ...]:
+    """Loops and comprehension clauses that repeat ``node``, outermost first."""
+    found: List[ast.AST] = []
+    child, parent = node, parents.get(id(node))
+    while parent is not None:
+        if isinstance(parent, (ast.For, ast.AsyncFor)):
+            # The iterable runs once, and so does the else block.
+            if child is not parent.iter and child not in parent.orelse:
+                found.append(parent)
+        elif isinstance(parent, ast.While):
+            if child not in parent.orelse:
+                found.append(parent)
+        elif isinstance(parent, ast.comprehension):
+            # A condition repeats with its own clause; an iterable does not.
+            if child is not parent.iter:
+                found.append(parent)
+        elif isinstance(parent, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            generators = parent.generators
+            if child in generators:
+                generators = generators[:generators.index(child)]
+            found.extend(reversed(generators))
+        child, parent = parent, parents.get(id(parent))
+    return tuple(reversed(found))
+
+
+def _is_comprehension_element(node: ast.AST, parents: Dict[int, ast.AST]) -> bool:
+    """True when a comprehension keeps ``node``'s result for each iteration."""
+    parent = parents.get(id(node))
+    if isinstance(parent, (ast.ListComp, ast.SetComp)):
+        return node is parent.elt
+    return isinstance(parent, ast.DictComp) and (node is parent.key or node is parent.value)
+
+
+def _accumulator_growth(
+    operation: SizedOperation, resets: List[Any], parents: Dict[int, ast.AST]
+) -> Tuple[int, bool]:
+    """How ``res`` grows in ``res = [*res, x]``: ``(growing loops, starts fixed)``.
+
+    A loop that also contains a reset starts it over, so only the loops inside
+    that one add to its size.
+    """
+    reset_loops = {id(loop) for reset in resets for loop in _enclosing_iterations(reset, parents)}
+    growing = 0
+    for loop in reversed(operation.enclosing):
+        if id(loop) in reset_loops:
+            break
+        growing += 1
+    starts_fixed = bool(resets) and all(
+        _fixed_size_literal(reset.value)
+        or (
+            isinstance(reset.value, ast.Call)
+            and isinstance(reset.value.func, ast.Name)
+            and reset.value.func.id in ("list", "tuple", "set")
+            and not reset.value.args
+        )
+        for reset in resets
+    )
+    return growing, starts_fixed
+
+
 class OperationAnalyzer:
     """Analyzes built-in operations, container allocations, performance pitfalls, and Python cost model."""
 
@@ -1417,6 +1645,7 @@ class OperationAnalyzer:
         # the analyzed tree even with a weak owner reference.
         self._module_enclosing_cache: Dict[int, Tuple[Any, Dict[int, List[Any]]]] = {}
         self._comp_shadow_cache: Dict[int, Tuple[Any, Dict[int, Set[str]]]] = {}
+        self._typing_import_cache: Dict[int, Tuple[Any, Set[str]]] = {}
 
     @staticmethod
     def _cache_get(cache: Dict[int, Tuple[Any, Any]], owner: Any) -> Optional[Any]:
@@ -1483,6 +1712,15 @@ class OperationAnalyzer:
             node_id: [ancestor for ancestor in (ref() for ref in refs) if ancestor is not None]
             for node_id, refs in enclosing_map.items()
         }
+
+    def _typing_imports(self, module_tree: Optional[ast.Module]) -> Set[str]:
+        if module_tree is None:
+            return set()
+        cached = self._cache_get(self._typing_import_cache, module_tree)
+        if cached is None:
+            cached = self._cache_put(self._typing_import_cache, module_tree, _find_typing_imports(module_tree))
+        return cached
+
     def get_comprehension_shadows(
         self,
         statements: List[ast.AST],
@@ -1648,6 +1886,7 @@ class OperationAnalyzer:
             part = self.analyze(scope, eager_annotations=eager, module_tree=module_tree, container_calls=container_calls)
             merged.operations.extend(part.operations)
             merged.unresolved_slices.extend(part.unresolved_slices)
+            merged.sized_operations.extend(part.sized_operations)
             merged.deferred_callbacks.extend(part.deferred_callbacks)
             merged.repeated_callbacks.extend(part.repeated_callbacks)
             merged.detected_allocations.extend(part.detected_allocations)
@@ -1821,6 +2060,26 @@ class OperationAnalyzer:
 
         # 2. Local type inference over this scope's own statements only
         self._analyze_scope_operations(body, loop_depths, report, walk, scope_node, module_tree, shadowed_names=shadowed_names, comp_shadows=comp_shadows, container_calls=container_calls)
+
+        # 3. Loops that repeat each operand-sized operation
+        # Assignments that give a name a value not built from the name itself.
+        resets: Dict[str, List[Any]] = {
+            operation.accumulator: [] for operation in report.sized_operations if operation.accumulator is not None
+        }
+        for node in nodes if resets else ():
+            if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+                targets = [name for name in bound_names(node) if name in resets]
+                read = {child.id for child in ast.walk(node.value) if isinstance(child, ast.Name)} if targets else set()
+                for name in targets:
+                    if name not in read:
+                        resets[name].append(node)
+        for operation in report.sized_operations:
+            operation.enclosing = _enclosing_iterations(operation.node, parents)
+            operation.is_comprehension_element = _is_comprehension_element(operation.node, parents)
+            if operation.accumulator is not None:
+                operation.growing_loops, operation.starts_fixed = _accumulator_growth(
+                    operation, resets[operation.accumulator], parents
+                )
 
     def _analyze_scope_operations(
         self,
@@ -2037,10 +2296,128 @@ class OperationAnalyzer:
             )
             return receiver_type if receiver_type in BUILTIN_SLICE_RECEIVER_TYPES else None
 
+        # An input that is never rebound keeps one size for the whole scope.
+        # ``s |= u`` updates the same object, so ``s`` is still the input.
+        parameters: Set[str] = {name for name in env if _is_scope_parameter(tree, name)} - untracked_bound_names - {
+            target.id
+            for stmt in statements
+            for child in walk([stmt])
+            if not isinstance(child, ast.AugAssign)
+            for target in ast.iter_child_nodes(child)
+            if isinstance(target, ast.Name) and isinstance(target.ctx, (ast.Store, ast.Del))
+        }
+        bindings = _ScopeBindings(tree)
+        sizer = OperandSizer(
+            parameters=parameters,
+            shadowed_names=shadowed_names,
+            is_constant_sized=lambda operand: (
+                _is_constant_sized_iter(operand, shadowed_names)
+                or is_constant_sized_materializing_call(operand, shadowed_names)
+            ),
+            is_fixed_size_local=bindings.is_fixed_size,
+            local_value=bindings.single_value,
+            scalar_parameters=frozenset(name for name in parameters if env[name] in ("int", "float", "bool")),
+        )
+
+        # An import binds ``List``, but it still names the built-in type.
+        operand_shadows = shadowed_names - self._typing_imports(module_tree)
+        name_evidence: Dict[Tuple[str, str], Optional[str]] = {}
+
+        def evidence_for_name(name: str, env_map: Dict[str, str]) -> Optional[str]:
+            key = (name, env_map.get(name, "unknown"))
+            if name not in bindings.annotated:
+                return key[1] if key[1] in COPYABLE_BUILTIN_CONTAINERS else None
+            if key not in name_evidence:
+                kind, _ = builtin_container_evidence(
+                    ast.Name(id=name, ctx=ast.Load()), env_map, tree, operand_shadows
+                )
+                name_evidence[key] = kind or _in_place_container_evidence(tree, name, env_map, operand_shadows)
+            return name_evidence[key]
+
+        def operand_evidence(operand: ast.AST, env_map: Dict[str, str], hidden: Set[str]) -> Optional[str]:
+            """Built-in container type of an operand, or None when unproven."""
+            if isinstance(operand, ast.Name):
+                if operand.id in hidden or operand.id in untracked_bound_names:
+                    return None
+                return evidence_for_name(operand.id, env_map)
+            if isinstance(operand, ast.BinOp) and type(operand.op) in SET_OPERATORS:
+                sides = (operand.left, operand.right)
+                return "set" if all(operand_evidence(side, env_map, hidden) == "set" for side in sides) else None
+            for name in ast.walk(operand):
+                if isinstance(name, ast.Name) and (name.id in hidden or name.id in untracked_bound_names):
+                    return None
+            return builtin_container_evidence(operand, env_map, tree, operand_shadows | hidden)[0]
+
+        def record_sized_operation(child: ast.AST, env_map: Dict[str, str], assigned: Dict[int, str]):
+            """Record unpacking, set operators and list equality (issue #346)."""
+            hidden = comp_shadow_map.get(id(child), set()) | lambda_shadow_map.get(id(child), set())
+            size = partial(sizer.size, hidden=hidden)
+            found: List[Tuple[str, Any, Any, str, bool, Tuple[Any, ...]]] = []
+            if isinstance(child, (ast.List, ast.Tuple, ast.Set)) and isinstance(getattr(child, "ctx", ast.Load()), ast.Load):
+                # The size also tells whether any entry is starred at all.
+                copied = sizer.unpacked_size(child, hidden)
+                found.append((UNPACKING, copied, copied, "copies every unpacked element into a new container", True,
+                              copied.parts if copied.kind == "sum" else (copied,)))
+            elif isinstance(child, (ast.BinOp, ast.AugAssign)) and type(child.op) in SET_OPERATORS:
+                in_place = isinstance(child, ast.AugAssign)
+                left, right = (child.target, child.value) if in_place else (child.left, child.right)
+                if all(operand_evidence(operand, env_map, hidden) == "set" for operand in (left, right)):
+                    time, space = operator_costs(child.op, size(left), size(right), in_place)
+                    symbol = SET_OPERATORS[type(child.op)] + ("=" if in_place else "")
+                    found.append((SET_OPERATOR, time, space, f"set '{symbol}' walks its operands", True,
+                                  (size(left), size(right))))
+            elif isinstance(child, ast.Compare):
+                operands = [child.left, *child.comparators]
+                for op, left, right in zip(child.ops, operands, operands[1:]):
+                    if isinstance(op, (ast.Eq, ast.NotEq)) and all(
+                        operand_evidence(operand, env_map, hidden) == "list" for operand in (left, right)
+                    ):
+                        time = combine("min", (size(left), size(right)))
+                        found.append((LIST_EQUALITY, time, CONSTANT_SIZE,
+                                      "list equality compares elements until they differ", False,
+                                      (size(left), size(right))))
+            for kind, time, space, description, is_tight, operands in found:
+                if time == CONSTANT_SIZE and space == CONSTANT_SIZE:
+                    continue
+                name = assigned.get(id(child))
+                operation = SizedOperation(
+                    kind=kind,
+                    node=child,
+                    line=getattr(child, "lineno", 0),
+                    column=getattr(child, "col_offset", 0) + 1,
+                    time=time,
+                    space=space,
+                    description=description,
+                    operands=operands,
+                    is_tight=is_tight,
+                    accumulator=name if name is not None and _reads_accumulator(child, name) else None,
+                )
+                report.sized_operations.append(operation)
+                loop_depth = loop_nodes.get(id(child), 0)
+                report.operations.append({
+                    "name": kind,
+                    "cost": "O(n)",  # replaced by the composed bound
+                    "line": operation.line,
+                    "column": operation.column,
+                    "in_loop": loop_depth > 0,
+                    "loop_depth": loop_depth,
+                    "basis": description,
+                    "sized_operation": operation,
+                })
+
         def inspect_node_operations(node: ast.AST, env_map: Dict[str, str]):
             # Nested def/class bodies are deferred: only their definition-time
             # expressions (decorators, defaults, bases) run in this scope.
+            assigned: Dict[int, str] = {}
+            subscript_indexes: Set[int] = set()
             for child in walk([node]):
+                if isinstance(child, ast.Assign) and len(child.targets) == 1 and isinstance(child.targets[0], ast.Name):
+                    assigned[id(child.value)] = child.targets[0].id
+                elif isinstance(child, ast.Subscript):
+                    # ``tuple[*Ts]`` is a type expression, not a container copy.
+                    subscript_indexes.add(id(child.slice))
+                if id(child) not in subscript_indexes:
+                    record_sized_operation(child, env_map, assigned)
                 loop_depth = loop_nodes.get(id(child), 0)
                 in_loop = loop_depth > 0
                 lineno = getattr(child, "lineno", 0)
