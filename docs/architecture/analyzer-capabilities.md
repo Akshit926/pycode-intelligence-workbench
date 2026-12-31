@@ -469,6 +469,8 @@ would be confused with a string size, the total stays partial.
 See [CPython's Unicode implementation](https://github.com/python/cpython/blob/3.13/Objects/unicodeobject.c)
 for width conversions and allocation details.
 
+**Membership outside loops (issue #345).** A single `x in seq` or `x not in seq` at function scope costs $O(n)$ time when `seq` is proven to be a built-in `list` or `tuple` (literal, constructor, agreeing assignment or annotation). Sets and dicts stay $O(1)$. A literal of constants such as `x in (1, 2, 3)` stays $O(1)$. Inside a loop the existing linear-search-in-loop rule still applies, and membership inside a lambda or comprehension is left to the rules that already handle those.
+
 Literals and agreeing local bindings supply receiver evidence. An unshadowed
 built-in annotation is a conditional contract, not a runtime guarantee; a
 source class with an unproven or non-`object` base prevents using such an
@@ -607,7 +609,10 @@ The analyzer distinguishes between **Confidence in the derived bound** and **Com
 2. **Deterministic Preorder Invariant**: Scopes are indexed strictly by their occurrence in the AST:
    - Downstream metrics engines (CFG, Halstead, Structural) preserve this exact canonical sequence.
 
-### Statement-Level Implicit Exception Sources (table v1.2)
+### Statement-Level Implicit Exception Sources (table v1.4)
+
+Implementation sources: `backend/app/analyzers/implicit_exceptions.py` and
+`backend/app/analyzers/cfg_builder.py`.
 
 For statements evaluated inside an enclosing `try`, `finally` or `with`, the CFG builder records conservative exceptional edges that start at the basic block evaluating the statement (issue #199). The versioned table in `backend/app/analyzers/implicit_exceptions.py` defines the modeled operations. Built-in exception classes from the table are assigned only when the receiver, operands, and index/slice bounds are proven to use built-in semantics (literal values, displays, or unshadowed built-in constructors). Otherwise the source stays an unknown candidate so custom properties, descriptors, and dunder overrides can still raise types outside the table:
 
@@ -620,17 +625,21 @@ For statements evaluated inside an enclosing `try`, `finally` or `with`, the CFG
 | Membership tests `in` / `not in` | candidate (unknown) |
 | Calls (dynamic calls and unproven built-in calls) | candidate (unknown) |
 | `for` iteration and comprehension/generator-expression iterables | `TypeError` |
+| Async iterator acquisition (`__aiter__`) | candidate (unknown) |
+| Async iterator advancement (`async for`, asynchronously consumed async generator expressions and comprehensions) | candidate (unknown) |
 | Iterable unpacking | `TypeError`, `ValueError` |
-| `with` / `async with` context entry | candidate (unknown) |
+| `with` context entry | candidate (unknown) |
+| `async with` context entry (`__aenter__`) | candidate (unknown) |
+| `async with` context exit (`__aexit__`) | candidate (unknown); none for a source-defined `__aexit__` proven not to raise |
 | `await` | candidate (unknown) |
 
 Operations are omitted only when literal syntax proves they cannot fail (for example `1 + 2`, `[1, 2][0]`, `len([1])`, `for i in range(3)`, or unpacking a same-length display). Built-in names bound anywhere in the module are not trusted. An unproven receiver such as `data.attr`, `left + right`, `data[0]`, or `for item in data` remains a candidate with unknown type.
 
-Generator expressions are iterable but not sized: `len(item for item in data)` is a `TypeError` candidate, and creating a generator expression evaluates only its outermost iterable. When a generator expression is consumed (`for`, `list`, `sum`, `any`, `all`, and similar built-ins), the analyzer inspects the element expression, filters, and nested generator iterables. A generator expression that is only stored, returned, or passed to an unknown call is reported as deferred/unmodeled and keeps an unknown exception candidate so later consumption cannot disappear from the CFG.
+Generator expressions are iterable but not sized: `len(item for item in data)` is a `TypeError` candidate, and creating a generator expression evaluates only its outermost iterable. For synchronous generator expressions, consumers such as `for`, `list`, `sum`, `any`, and `all` cause the analyzer to inspect the element expression, filters, and nested generator iterables. An async generator expression whose leftmost clause uses `async for` acquires that clause's iterator during expression creation, but defers advancement and the rest of its body until asynchronous consumption; synchronous consumers do not advance it. A generator expression that is only stored, returned, or passed to an unknown call is reported as deferred/unmodeled and keeps an unknown exception candidate so later consumption cannot disappear from the CFG.
 
-Routing reuses explicit-raise dispatch: a handler that catches every possible class stops propagation (labelled `matched`); a handler that catches only some possible classes, an unresolved handler, `except*`, or an unknown-type candidate keeps later handlers and the unhandled path reachable (labelled `candidate`). Edges pass through active `finally` and `with` cleanup contexts inside-out. Context-manager entry edges do not pass through that same `with`'s cleanup, because `__exit__` is not called when `__enter__` fails. Unknown calls and dynamic protocols stay candidates and are never given a fabricated exception type.
+Routing reuses explicit-raise dispatch: a handler that catches every possible class stops propagation (labelled `matched`); a handler that catches only some possible classes, an unresolved handler, `except*`, or an unknown-type candidate keeps later handlers and the unhandled path reachable (labelled `candidate`). Edges pass through active `finally` and `with` cleanup contexts inside-out. Async iterator acquisition (`__aiter__`) and advancement (`__anext__`) are separate unknown sources: `StopAsyncIteration` from advancement follows normal exhaustion, while acquisition failures remain routable to enclosing handlers. Context-entry failures do not pass through that same manager's cleanup. Each item in a multi-manager `async with` is modeled at its own entry point, so a later entry failure unwinds only earlier managers, in reverse order. Async context-exit failures are candidate outcomes from both normal and specialized cleanup blocks; they route through enclosing handlers and outer cleanup and replace the pending transfer on the failure path without re-entering the same manager. Async comprehension advancement is exposed as an unknown candidate on its containing statement; the separate comprehension graph remains `PARTIAL` for async suspension/cardinality. Unknown calls and dynamic protocols stay candidates and are never given a fabricated exception type.
 
-Limitations: a `try` whose body has modeled sources reports a versioned "conservative candidates" limitation; a body with unmodeled operations (`import`, `match` patterns, decorator application, async iteration/comprehensions/context managers, deferred generator-expression execution, exception injection at `yield`) keeps the coarse try-entry candidate dispatch and reports which operations were not modeled. Statement bodies that provably cannot raise keep their handlers unreachable. Implicit exceptions raised outside any `try`/`finally`/`with` are not drawn, since they simply leave the scope. Regression tests: `test_cfg_implicit_exceptions.py`.
+Limitations: a `try` whose body has modeled sources reports a versioned "conservative candidates" limitation; a body with unmodeled operations (`import`, `match` patterns, decorator application, deferred generator-expression execution, exception injection at `yield`) keeps the coarse try-entry candidate dispatch and reports which operations were not modeled. Async protocol implementations remain unknown because proving them would require executing user code; the exception is a source-defined `__aexit__` whose result is proven from syntax, described in the next section. Statement bodies that provably cannot raise keep their handlers unreachable. Implicit exceptions raised outside any `try`/`finally`/`with` are not drawn, since they simply leave the scope. Regression tests: `test_cfg_implicit_exceptions.py` and `test_comprehension_cfg.py`.
 
 ### Exception Suppression by Source-Defined Context Managers
 
@@ -762,8 +771,8 @@ Early error-response return
    - While the Pydantic `AnalyzeResponse` schema specifies default values (`scope_metrics = []` and `project_metrics = None`), their presence in the schema contract does not indicate that the metrics pipeline ran for a failed parse.
    - Therefore, the metrics pipeline does **not** run for every HTTP request, and HTTP responses indicating syntax errors (`success: false`) do not contain dynamically populated metrics.
 3. **Database Persistence Boundary**:
-   - Dynamically calculated Phase 1B.2 metrics (`scope_metrics` and `project_metrics`) are computed per request and returned in the HTTP response.
-   - They are **not persisted** to historical analysis records in `AnalysisResult` (`backend/app/models/models.py`), which only stores core asymptotic results and legacy statistics.
+   - Phase 1B.2 metrics (`scope_metrics` and `project_metrics`) are computed per request and returned in the HTTP response.
+   - They are saved with the analysis result in the `comparison_snapshot` and `analysis_snapshot` columns of `AnalysisResult` (`backend/app/models/models.py`), and are not recomputed when a record is retrieved.
 
 ### 11.3 Acceptance Consideration 14 Reconciliation
 
