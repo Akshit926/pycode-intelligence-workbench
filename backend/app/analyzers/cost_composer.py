@@ -741,6 +741,7 @@ class CostComposer:
             skip_nested_functions=True,
             module_tree=module_tree,
             async_bounds=self.call_graph.async_bounds,
+            iterator_bounds=self.call_graph.iterator_bounds,
         )
         cost.loops = loops
 
@@ -1033,6 +1034,8 @@ class CostComposer:
             loop = pending.pop()
             if loop.async_bound:
                 may_skip_body |= bool(loop.async_bound.limitations or not loop.async_bound.count)
+            if loop.iterator_bound:
+                may_skip_body |= bool(loop.iterator_bound.limitations or not loop.iterator_bound.count)
             if loop.bound_symbol == "unknown":
                 unknown_loop = loop
                 break
@@ -1548,7 +1551,10 @@ class CostComposer:
         for fid in scc:
             finfo = self.index.functions.get(fid)
             if finfo and isinstance(finfo.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                loops = self.loop_analyzer.analyze(finfo.node, skip_nested_functions=True, module_tree=module_tree)
+                loops = self.loop_analyzer.analyze(
+                    finfo.node, skip_nested_functions=True, module_tree=module_tree,
+                    iterator_bounds=self.call_graph.iterator_bounds,
+                )
                 for loop in loops:
                     tree_c = loop.compute_tree_complexity()
                     max_local_work = ComplexityClass.dominant_of(max_local_work, tree_c)
@@ -1777,10 +1783,15 @@ class CostComposer:
                                 "reason": f"Call to '{site.callee_name}' ({c_cost.big_o}) inside async loop with unknown stream cardinality",
                             })
                         elif c_cost > ComplexityClass.constant():
+                            iterator_factor = self.iterator_loop_multiplier(site, loops)
+                            multiplier = multiplier or iterator_factor
                             loop_depth = max(1, site.loop_depth)
                             multiplier = multiplier or ComplexityClass.polynomial(float(loop_depth))
                             is_independent = any(ac.get("category") == "INDEPENDENT_INPUT_SIZE" for ac in site.arg_classifications)
-                            if self._string_call_profile(site) is not None:
+                            if iterator_factor is not None and iterator_factor.category == "constant":
+                                # A fixed number of calls does not scale the callee.
+                                scaled_cost = c_cost
+                            elif self._string_call_profile(site) is not None:
                                 if string_loop_bounds is None:
                                     string_loop_bounds = self._string_loop_bounds(loops)
                                 bound = string_loop_bounds.get((site.enclosing_loop_id, loop_depth), multiplier)
@@ -5079,6 +5090,23 @@ class CostComposer:
                         return None
                 else:
                     factor = ComplexityClass.multiply(factor, ComplexityClass.linear())
+                continue
+            loop = next((item for item in loops if item.lineno == node.lineno), None)
+            if loop is None or loop.bound_symbol == "unknown":
+                return None
+            factor = ComplexityClass.multiply(factor, ComplexityClass.from_big_o(loop.complexity_class))
+            loops = loop.children
+        return factor
+
+    def iterator_loop_multiplier(self, site: CallSite, loops: List[LoopInfo]) -> Optional[ComplexityClass]:
+        """Product of the enclosing bounds when a local iterator loop is among them."""
+        nodes = site.enclosing_loops or []
+        if not any(isinstance(n, ast.For) and n.iter in self.call_graph.iterator_bounds for n in nodes):
+            return None
+        factor = ComplexityClass.constant()
+        for node in nodes:
+            if isinstance(node, ast.comprehension):
+                factor = ComplexityClass.multiply(factor, ComplexityClass.linear())
                 continue
             loop = next((item for item in loops if item.lineno == node.lineno), None)
             if loop is None or loop.bound_symbol == "unknown":
