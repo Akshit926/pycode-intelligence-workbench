@@ -181,6 +181,14 @@ class PropertyResolver:
         self._scope_decls_cache: Dict[str, Tuple[Set[str], Set[str]]] = {}
         self._nonlocal_mutations_cache: Dict[str, Set[str]] = {}
         self._class_bindings: Dict[str, Dict[str, List[Tuple[ast.AST, bool]]]] = {}
+        self._scope_alias_tables: Dict[
+            str, Tuple[Dict[str, List[Tuple[ast.AST, bool]]], Set[str], Set[str]]
+        ] = {}
+        self._nonlocal_mutated: Dict[str, Set[str]] = {}
+        self._reflected_bindings: Set[Tuple[str, str]] = set()
+        self._reflection_all = False
+        self._descriptor_class_patches: Dict[str, Set[str]] = {}
+        self._descriptor_class_patched_all: Set[str] = set()
         self._hierarchies: Dict[str, Tuple[List[ClassInfo], bool]] = {}
         self._override_cache: Dict[Tuple[str, str], bool] = {}
         self._derive_cache: Dict[Tuple[str, str], bool] = {}
@@ -327,6 +335,26 @@ class PropertyResolver:
                 return None
             return target
         return None
+
+    def constructed_hierarchy(self, caller_id: str, expr: ast.expr) -> List[ClassInfo]:
+        """The complete lookup order of ``expr``'s class, or ``[]`` unless it is exactly proven.
+
+        Only constructor evidence counts: an annotation or ``self`` may denote
+        an instance of a subclass. A source that writes ``__class__`` or
+        ``__bases__``, or writes attributes under unknown names, can change what
+        the type provides, so it proves nothing.
+        """
+        if self._dynamic_state or self._stored_names & {"__class__", "__bases__"}:
+            return []
+        receiver = self._receiver(caller_id, expr, frozenset(), frozenset())
+        if receiver.kind != "instance" or receiver.cls is None or not receiver.exact:
+            return []
+        hierarchy, complete = self._hierarchy(receiver.cls)
+        return hierarchy if complete else []
+
+    def special_method(self, hierarchy: List[ClassInfo], name: str) -> Optional[FunctionInfo]:
+        """The plain, unpatched method an implicit lookup of ``name`` on the type finds."""
+        return self._special_method(hierarchy, name, ("method", "async_function")).accessor
 
     @staticmethod
     def access_kind(node: ast.Attribute, *, as_read: bool = False) -> str:
@@ -1113,6 +1141,314 @@ class PropertyResolver:
                 else:
                     self._patched_all = True
 
+        self._compute_nonlocal_mutations()
+        self._scan_alias_reflection()
+
+    def _scope_statements(self, scope_id: str) -> List[ast.stmt]:
+        if scope_id == "<module>":
+            return list(self._tree.body) if isinstance(self._tree, ast.Module) else []
+        if scope_id.startswith("class:"):
+            klass = self.index.classes.get(scope_id)
+            return list(klass.node.body) if klass is not None else []
+        func = self.index.functions.get(scope_id)
+        if func is not None and isinstance(func.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            return list(func.node.body)
+        return []
+
+    def _alias_scope_table(
+        self, scope_id: str
+    ) -> Tuple[Dict[str, List[Tuple[ast.AST, bool]]], Set[str], Set[str]]:
+        """All bindings in ``scope_id`` (including nested defs/classes), plus global/nonlocal names."""
+        cached = self._scope_alias_tables.get(scope_id)
+        if cached is not None:
+            return cached
+        statements = self._scope_statements(scope_id)
+        direct = {id(stmt) for stmt in statements}
+        table: Dict[str, List[Tuple[ast.AST, bool]]] = {}
+        globals_in_scope: Set[str] = set()
+        nonlocals_in_scope: Set[str] = set()
+        at_module_or_class = scope_id == "<module>" or scope_id.startswith("class:")
+        for node in iter_binding_nodes(statements, eager_annotations=self.index.eager_annotations):
+            if isinstance(node, ast.Global):
+                globals_in_scope.update(node.names)
+                continue
+            if isinstance(node, ast.Nonlocal):
+                nonlocals_in_scope.update(node.names)
+                continue
+            if isinstance(node, _DEF_NODES):
+                table.setdefault(node.name, []).append((node, id(node) in direct))
+                continue
+            if at_module_or_class and isinstance(node, ast.AnnAssign) and node.value is None:
+                continue  # bare module/class annotations bind nothing
+            for bound in bound_names(node):
+                table.setdefault(bound, []).append((node, id(node) in direct))
+        result = (table, globals_in_scope, nonlocals_in_scope)
+        self._scope_alias_tables[scope_id] = result
+        return result
+
+    def _parent_non_class_scope(
+        self, scope_id: str
+    ) -> Tuple[Optional[str], Optional[Tuple[int, int]]]:
+        """Nearest enclosing function/module scope above ``scope_id``, skipping class scopes."""
+        if scope_id == "<module>":
+            return None, None
+        if scope_id.startswith("class:"):
+            cls = self.index.classes.get(scope_id)
+            if cls is None:
+                return None, None
+            pid = cls.parent_scope_id
+            pos: Tuple[int, int] = (cls.lineno, cls.node.col_offset)
+        else:
+            fn = self.index.functions.get(scope_id)
+            if fn is None:
+                return None, None
+            pid = fn.parent_scope_id
+            pos = (fn.lineno, fn.col_offset)
+        while pid is not None and pid.startswith("class:"):
+            enc_cls = self.index.classes.get(pid)
+            if enc_cls is None:
+                return None, None
+            pos = (enc_cls.lineno, enc_cls.node.col_offset)
+            pid = enc_cls.parent_scope_id
+        return pid, pos
+
+    def _compute_nonlocal_mutations(self) -> None:
+        """Marks enclosing function bindings targeted by ``nonlocal`` in any nested scope."""
+        scope_ids = [fid for fid in self.index.functions if fid != "<module>"] + list(
+            self.index.classes
+        )
+        for scope_id in scope_ids:
+            _, _, nonlocals_in_scope = self._alias_scope_table(scope_id)
+            if not nonlocals_in_scope:
+                continue
+            for name in nonlocals_in_scope:
+                cur, _ = self._parent_non_class_scope(scope_id)
+                while cur is not None and cur != "<module>":
+                    enc_fn = self.index.functions.get(cur)
+                    if enc_fn is None:
+                        break
+                    enc_table, _, _ = self._alias_scope_table(cur)
+                    if name in enc_fn.parameters or name in enc_table:
+                        self._nonlocal_mutated.setdefault(cur, set()).add(name)
+                        break
+                    cur, _ = self._parent_non_class_scope(cur)
+
+    def _owning_scope_for_name(self, scope_id: str, name: str) -> str:
+        """The scope that owns ``name`` when referenced from ``scope_id``."""
+        if name in self._global_names or scope_id == "<module>":
+            return "<module>"
+        cur: Optional[str] = scope_id
+        while cur is not None and cur != "<module>":
+            if cur.startswith("class:"):
+                cur, _ = self._parent_non_class_scope(cur)
+                continue
+            fn = self.index.functions.get(cur)
+            if fn is None:
+                break
+            table, globals_in_scope, nonlocals_in_scope = self._alias_scope_table(cur)
+            if name in globals_in_scope:
+                return "<module>"
+            if name not in nonlocals_in_scope and (name in fn.parameters or name in table):
+                return cur
+            cur, _ = self._parent_non_class_scope(cur)
+        return "<module>"
+
+    def _scan_alias_reflection(self) -> None:
+        """Collects reflective namespace/attribute mutations that invalidate descriptor aliases."""
+        if self._tree is None:
+            return
+        if (
+            self.index._has_dynamic_globals_mutation
+            or self.index._has_dynamic_sys_modules_mutation
+        ):
+            self._reflection_all = True
+
+        func_nodes = {
+            id(f.node): f.func_id
+            for f in self.index.functions.values()
+            if f.func_id != "<module>"
+        }
+        class_nodes = {id(c.node): c.class_id for c in self.index.classes.values()}
+        dict_mutators = frozenset({"update", "setdefault", "pop", "popitem", "clear"})
+        ns_aliases: Dict[Tuple[str, str], str] = {}
+
+        def ns_kind(expr: ast.AST, scope_id: str) -> Optional[str]:
+            if isinstance(expr, ast.Name):
+                owner = self._owning_scope_for_name(scope_id, expr.id)
+                return ns_aliases.get((owner, expr.id)) or ns_aliases.get(("<module>", expr.id))
+            if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
+                fname = expr.func.id
+                if not expr.args and not expr.keywords and fname in ("globals", "locals", "vars"):
+                    if fname == "globals" or scope_id == "<module>":
+                        return "globals"
+                    return f"locals:{scope_id}"
+            if (
+                isinstance(expr, ast.Attribute)
+                and expr.attr == "modules"
+                and self.index.resolve_origin(expr) == "sys.modules"
+            ):
+                return "sys_modules"
+            return None
+
+        def is_sys_modules_entry(expr: ast.AST, scope_id: str) -> bool:
+            return isinstance(expr, ast.Subscript) and ns_kind(expr.value, scope_id) == "sys_modules"
+
+        def record_ns_mutation(kind: str, const_key: Optional[str]) -> None:
+            if kind == "sys_modules":
+                self._reflection_all = True
+                return
+            target_scope = "<module>" if kind == "globals" else kind.split(":", 1)[1]
+            if const_key is not None:
+                self._reflected_bindings.add((target_scope, const_key))
+            else:
+                self._reflection_all = True
+
+        def record_dict_target(target: ast.AST, scope_id: str) -> None:
+            if is_sys_modules_entry(target, scope_id):
+                self._reflection_all = True
+                return
+            if not isinstance(target, ast.Name):
+                return
+            cls = self._resolve_descriptor_class_ref(
+                scope_id, target, None, frozenset(), check_reflection=False
+            )
+            if cls is not None:
+                self._descriptor_class_patched_all.add(cls.class_id)
+                self._patched_all = True
+                return
+            owner = self._owning_scope_for_name(scope_id, target.id)
+            self._reflected_bindings.add((owner, target.id))
+
+        def walk(node: ast.AST, scope_id: str) -> None:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                child_scope = (
+                    class_nodes.get(id(node))
+                    if isinstance(node, ast.ClassDef)
+                    else func_nodes.get(id(node))
+                )
+                for field, value in ast.iter_fields(node):
+                    target_scope = (child_scope or scope_id) if field == "body" else scope_id
+                    if isinstance(value, ast.AST):
+                        walk(value, target_scope)
+                    elif isinstance(value, list):
+                        for item in value:
+                            if isinstance(item, ast.AST):
+                                walk(item, target_scope)
+                return
+
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        kind = ns_kind(node.value, scope_id)
+                        if kind is not None:
+                            owner = self._owning_scope_for_name(scope_id, target.id)
+                            ns_aliases[(owner, target.id)] = kind
+            elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                if isinstance(node.target, ast.Name):
+                    kind = ns_kind(node.value, scope_id)
+                    if kind is not None:
+                        owner = self._owning_scope_for_name(scope_id, node.target.id)
+                        ns_aliases[(owner, node.target.id)] = kind
+
+            if isinstance(node, ast.Attribute) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                if is_sys_modules_entry(node.value, scope_id):
+                    self._reflected_bindings.add(("<module>", node.attr))
+                elif isinstance(node.value, ast.Name):
+                    if node.attr == "__class__":
+                        owner = self._owning_scope_for_name(scope_id, node.value.id)
+                        self._reflected_bindings.add((owner, node.value.id))
+                    cls = self._resolve_descriptor_class_ref(
+                        scope_id, node.value, None, frozenset(), check_reflection=False
+                    )
+                    if cls is not None:
+                        self._descriptor_class_patches.setdefault(cls.class_id, set()).add(
+                            node.attr
+                        )
+                elif node.attr == "__class__":
+                    self._reflection_all = True
+            elif isinstance(node, ast.Subscript) and isinstance(node.ctx, (ast.Store, ast.Del)):
+                kind = ns_kind(node.value, scope_id)
+                const_key = (
+                    node.slice.value
+                    if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str)
+                    else None
+                )
+                if kind is not None:
+                    record_ns_mutation(kind, const_key)
+                elif isinstance(node.value, ast.Attribute) and node.value.attr == "__dict__":
+                    record_dict_target(node.value.value, scope_id)
+                elif (
+                    isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Name)
+                    and node.value.func.id == "vars"
+                    and len(node.value.args) == 1
+                ):
+                    record_dict_target(node.value.args[0], scope_id)
+            elif isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name) and node.func.id in ("eval", "exec"):
+                    self._reflection_all = True
+                elif (
+                    isinstance(node.func, ast.Name)
+                    and node.func.id in ("setattr", "delattr")
+                    and len(node.args) >= 2
+                ):
+                    target = node.args[0]
+                    name_arg = node.args[1]
+                    const_attr = (
+                        name_arg.value
+                        if isinstance(name_arg, ast.Constant) and isinstance(name_arg.value, str)
+                        else None
+                    )
+                    if is_sys_modules_entry(target, scope_id):
+                        if const_attr is not None:
+                            self._reflected_bindings.add(("<module>", const_attr))
+                        else:
+                            self._reflection_all = True
+                    elif isinstance(target, ast.Name):
+                        cls = self._resolve_descriptor_class_ref(
+                            scope_id, target, None, frozenset(), check_reflection=False
+                        )
+                        if cls is not None:
+                            if const_attr is not None:
+                                self._descriptor_class_patches.setdefault(
+                                    cls.class_id, set()
+                                ).add(const_attr)
+                                if target.id != cls.name:
+                                    self._patched_names.add(const_attr)
+                            else:
+                                self._descriptor_class_patched_all.add(cls.class_id)
+                                self._patched_all = True
+                        else:
+                            owner = self._owning_scope_for_name(scope_id, target.id)
+                            self._reflected_bindings.add((owner, target.id))
+                elif (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr in dict_mutators
+                ):
+                    kind = ns_kind(node.func.value, scope_id)
+                    if kind is not None:
+                        record_ns_mutation(kind, None)
+                    elif (
+                        isinstance(node.func.value, ast.Attribute)
+                        and node.func.value.attr == "__dict__"
+                    ):
+                        record_dict_target(node.func.value.value, scope_id)
+                    elif (
+                        isinstance(node.func.value, ast.Call)
+                        and isinstance(node.func.value.func, ast.Name)
+                        and node.func.value.func.id == "vars"
+                        and len(node.func.value.args) == 1
+                    ):
+                        record_dict_target(node.func.value.args[0], scope_id)
+                for arg in list(node.args) + [kw.value for kw in node.keywords]:
+                    if ns_kind(arg, scope_id) is not None:
+                        self._reflection_all = True
+
+            for child in ast.iter_child_nodes(node):
+                walk(child, scope_id)
+
+        walk(self._tree, "<module>")
+
     # ------------------------------------------------------- receiver evidence
     def _receiver(
         self,
@@ -1454,7 +1790,9 @@ class PropertyResolver:
             )
         return False
 
-    def _special_method(self, hierarchy: List[ClassInfo], name: str) -> PropertyAccess:
+    def _special_method(
+        self, hierarchy: List[ClassInfo], name: str, func_types: Tuple[str, ...] = ("method",)
+    ) -> PropertyAccess:
         """The plain method ``name`` that implicit lookup finds in ``hierarchy``."""
         if self._patched_all or name in self._stored_names:
             return PropertyAccess(reason="class_patched")
@@ -1468,22 +1806,188 @@ class PropertyResolver:
                 and bindings[0][1]
                 and len(infos) == 1
                 and infos[0].node is bindings[0][0]
-                and infos[0].func_type == "method"
+                and infos[0].func_type in func_types
                 and not infos[0].node.decorator_list
             ):
                 return PropertyAccess(accessor=infos[0])
             return PropertyAccess(reason="dynamic_member")
         return NO_ACCESSOR
 
-    def _descriptor_class(self, klass: ClassInfo, node: ast.AST) -> Optional[ClassInfo]:
-        """The source class with ``__get__`` that a class-body assignment instantiates."""
-        if not (
-            isinstance(node, (ast.Assign, ast.AnnAssign))
-            and isinstance(node.value, ast.Call)
-            and isinstance(node.value.func, ast.Name)
-        ):
+    @staticmethod
+    def _is_simple_alias_assign(stmt: ast.AST) -> bool:
+        if isinstance(stmt, ast.Assign):
+            return len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name)
+        if isinstance(stmt, ast.AnnAssign):
+            return isinstance(stmt.target, ast.Name) and stmt.value is not None
+        return False
+
+    def _scope_has_wildcard_import(self, scope_id: str) -> bool:
+        if scope_id == "<module>":
+            return self.index._has_module_wildcard_import
+        if scope_id.startswith("class:"):
+            cls = self.index.classes.get(scope_id)
+            return cls.has_wildcard_import if cls is not None else True
+        fn = self.index.functions.get(scope_id)
+        return fn.has_wildcard_import if fn is not None else True
+
+    def _resolve_descriptor_class_ref(
+        self,
+        scope_id: str,
+        expr: ast.AST,
+        use_pos: Optional[Tuple[int, int]],
+        visiting: FrozenSet[Tuple[str, str]],
+        *,
+        check_reflection: bool = True,
+    ) -> Optional[ClassInfo]:
+        """Resolves ``expr`` (class name or alias chain) to a unique unconditional source class."""
+        if not isinstance(expr, ast.Name):
             return None
-        cls = self.index.resolve_visible_class(klass.class_id, node.value.func.id)
+        if check_reflection and self._reflection_all:
+            return None
+        name = expr.id
+        cur_scope: Optional[str] = scope_id
+        cur_pos = use_pos
+        while cur_scope is not None:
+            if self._scope_has_wildcard_import(cur_scope):
+                return None
+            if name in self._global_names:
+                return None
+            if check_reflection and (cur_scope, name) in self._reflected_bindings:
+                return None
+            if name in self._nonlocal_mutated.get(cur_scope, ()):
+                return None
+
+            table, globals_in_scope, nonlocals_in_scope = self._alias_scope_table(cur_scope)
+            if name in globals_in_scope:
+                return None
+            if name in nonlocals_in_scope:
+                cur_scope, cur_pos = self._parent_non_class_scope(cur_scope)
+                continue
+
+            if not cur_scope.startswith("class:") and cur_scope != "<module>":
+                fn = self.index.functions.get(cur_scope)
+                if fn is None or name in fn.parameters:
+                    return None
+
+            bindings = table.get(name)
+            if not bindings:
+                cur_scope, cur_pos = self._parent_non_class_scope(cur_scope)
+                continue
+
+            if len(bindings) != 1 or not bindings[0][1]:
+                return None
+            stmt = bindings[0][0]
+            bind_pos = (stmt.lineno, getattr(stmt, "col_offset", 0))
+            if cur_pos is not None and bind_pos >= cur_pos:
+                return None
+            if isinstance(stmt, ast.ClassDef) and not cur_scope.startswith("class:"):
+                for cls in self.index.name_to_classes.get(name, []):
+                    if cls.node is stmt and not cls.is_conditional:
+                        return cls
+                return None
+            if self._is_simple_alias_assign(stmt):
+                key = (cur_scope, name)
+                if key in visiting:
+                    return None
+                return self._resolve_descriptor_class_ref(
+                    cur_scope,
+                    stmt.value,
+                    bind_pos,
+                    visiting | {key},
+                    check_reflection=check_reflection,
+                )
+            return None
+        return None
+
+    def _resolve_descriptor_instance_expr(
+        self,
+        scope_id: str,
+        expr: ast.AST,
+        use_pos: Optional[Tuple[int, int]],
+        visiting: FrozenSet[Tuple[str, str]],
+    ) -> Optional[ClassInfo]:
+        """Resolves a class-body descriptor RHS or alias chain to its source descriptor class."""
+        if self._reflection_all:
+            return None
+        if isinstance(expr, ast.Call):
+            call_pos = (expr.lineno, getattr(expr, "col_offset", 0))
+            return self._resolve_descriptor_class_ref(scope_id, expr.func, call_pos, visiting)
+        if not isinstance(expr, ast.Name):
+            return None
+        name = expr.id
+        cur_scope: Optional[str] = scope_id
+        cur_pos = use_pos
+        while cur_scope is not None:
+            if self._scope_has_wildcard_import(cur_scope):
+                return None
+            if name in self._global_names or (cur_scope, name) in self._reflected_bindings:
+                return None
+            if name in self._nonlocal_mutated.get(cur_scope, ()):
+                return None
+
+            table, globals_in_scope, nonlocals_in_scope = self._alias_scope_table(cur_scope)
+            if name in globals_in_scope:
+                return None
+            if name in nonlocals_in_scope:
+                cur_scope, cur_pos = self._parent_non_class_scope(cur_scope)
+                continue
+
+            if not cur_scope.startswith("class:") and cur_scope != "<module>":
+                fn = self.index.functions.get(cur_scope)
+                if fn is None or name in fn.parameters:
+                    return None
+
+            bindings = table.get(name)
+            if not bindings:
+                cur_scope, cur_pos = self._parent_non_class_scope(cur_scope)
+                continue
+
+            if len(bindings) != 1 or not bindings[0][1]:
+                return None
+            stmt = bindings[0][0]
+            bind_pos = (stmt.lineno, getattr(stmt, "col_offset", 0))
+            if cur_pos is not None and bind_pos >= cur_pos:
+                return None
+            if self._is_simple_alias_assign(stmt):
+                key = (cur_scope, name)
+                if key in visiting:
+                    return None
+                return self._resolve_descriptor_instance_expr(
+                    cur_scope, stmt.value, bind_pos, visiting | {key}
+                )
+            return None
+        return None
+
+    def _is_statically_constructed_descriptor(self, descriptor: ClassInfo) -> bool:
+        """True when ``descriptor(...)`` has no custom allocator or dynamic class modifiers."""
+        if descriptor.name in self._global_names:
+            return False
+        hierarchy, complete = self._hierarchy(descriptor)
+        if not complete:
+            return False
+        for klass in hierarchy:
+            if self.index.has_dynamic_class_creation(klass) or klass.has_wildcard_import:
+                return False
+            if self._bindings_in_class(klass).get("__new__"):
+                return False
+            if "__new__" in self._descriptor_class_patches.get(klass.class_id, ()):
+                return False
+            if klass.class_id in self._descriptor_class_patched_all:
+                return False
+        return True
+
+    def _descriptor_class(self, klass: ClassInfo, node: ast.AST) -> Optional[ClassInfo]:
+        """The source class with ``__get__`` that a class-body assignment instantiates or aliases."""
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)) or node.value is None:
+            return None
+        cls: Optional[ClassInfo] = None
+        if isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name):
+            cls = self.index.resolve_visible_class(klass.class_id, node.value.func.id)
+        if cls is None:
+            use_pos = (node.value.lineno, getattr(node.value, "col_offset", 0))
+            cls = self._resolve_descriptor_instance_expr(
+                klass.class_id, node.value, use_pos, frozenset()
+            )
         if cls is None:
             return None
         hierarchy, _ = self._hierarchy(cls)
@@ -1498,9 +2002,20 @@ class PropertyResolver:
             len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
         ):
             return PropertyAccess(reason="dynamic_member")
-        if self._constructed_class(klass.class_id, node.value.func.id) is not descriptor:
+        if isinstance(node, ast.AnnAssign) and not isinstance(node.target, ast.Name):
+            return PropertyAccess(reason="dynamic_member")
+        if not self._is_statically_constructed_descriptor(descriptor):
             return PropertyAccess(reason="custom_descriptor")
         hierarchy, _ = self._hierarchy(descriptor)
+        if any(
+            k.class_id in self._descriptor_class_patched_all
+            or bool(
+                self._descriptor_class_patches.get(k.class_id, set())
+                & {"__get__", "__set__", "__delete__", "__getattribute__"}
+            )
+            for k in hierarchy
+        ):
+            return PropertyAccess(reason="class_patched")
         data = any(
             self._bindings_in_class(k).get(hook) for k in hierarchy for hook in ("__set__", "__delete__")
         )
