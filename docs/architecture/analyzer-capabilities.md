@@ -745,8 +745,8 @@ Early error-response return
    - While the Pydantic `AnalyzeResponse` schema specifies default values (`scope_metrics = []` and `project_metrics = None`), their presence in the schema contract does not indicate that the metrics pipeline ran for a failed parse.
    - Therefore, the metrics pipeline does **not** run for every HTTP request, and HTTP responses indicating syntax errors (`success: false`) do not contain dynamically populated metrics.
 3. **Database Persistence Boundary**:
-   - Dynamically calculated Phase 1B.2 metrics (`scope_metrics` and `project_metrics`) are computed per request and returned in the HTTP response.
-   - They are **not persisted** to historical analysis records in `AnalysisResult` (`backend/app/models/models.py`), which only stores core asymptotic results and legacy statistics.
+   - Phase 1B.2 metrics (`scope_metrics` and `project_metrics`) are computed per request and returned in the HTTP response.
+   - They are saved with the analysis result in the `comparison_snapshot` and `analysis_snapshot` columns of `AnalysisResult` (`backend/app/models/models.py`), and are not recomputed when a record is retrieved.
 
 ### 11.3 Acceptance Consideration 14 Reconciliation
 
