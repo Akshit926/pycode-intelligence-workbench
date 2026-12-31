@@ -932,3 +932,112 @@ async def subject(stream):
         handled = 1
 """)
     assert "except MyError" in handler_targets(cfg)
+
+
+# -- async protocol sources inside source-defined managers (issues #321, #325) --
+
+def _async_guard(result, check=""):
+    return f"""
+class Guard:
+    async def __aenter__(self):
+        return self
+    async def __aexit__(self, exc_type, exc, tb):
+        {check}return {result}
+"""
+
+
+def _label_targets(cfg, kind):
+    """Final targets of the edges labelled with one implicit source kind."""
+    return {
+        cfg.nodes[e.target].label
+        for e in implicit_edges(cfg)
+        if e.label.startswith(f"implicit {kind} ") and e.edge_type != "with_cleanup"
+    }
+
+
+@pytest.mark.parametrize("result", ["True", "False"])
+def test_aexit_proven_not_to_raise_adds_no_exit_failure(result):
+    cfg = build(_async_guard(result) + """
+async def subject():
+    try:
+        async with Guard():
+            work()
+    except ValueError:
+        handled = 1
+""")
+    assert not any("async_context_exit" in (e.label or "") for e in cfg.edges)
+
+
+@pytest.mark.parametrize("result", ["True", "False"])
+def test_aexit_that_may_raise_keeps_the_exit_failure(result):
+    cfg = build(_async_guard(result, check="check(); ") + """
+async def subject():
+    try:
+        async with Guard():
+            work()
+    except ValueError:
+        handled = 1
+""")
+    assert "except ValueError" in _label_targets(cfg, "async_context_exit")
+
+
+def test_suppressing_aexit_stops_async_iteration_failures():
+    cfg = build(_async_guard("True") + """
+async def subject(stream):
+    try:
+        async with Guard():
+            async for item in stream:
+                seen = 1
+        after = 1
+    except ValueError:
+        handled = 1
+""")
+    assert _label_targets(cfg, "async_iteration") == set()
+    assert any(e.label == "suppressed by Guard.__aexit__ (line 4)" for e in cfg.edges)
+
+
+def test_propagating_aexit_still_consumes_stop_async_iteration():
+    cfg = build(_async_guard("False") + """
+async def subject(stream):
+    try:
+        async with Guard():
+            async for item in stream:
+                seen = 1
+    except StopAsyncIteration:
+        stopped = 1
+    except ValueError:
+        handled = 1
+""")
+    targets = _label_targets(cfg, "async_iteration")
+    assert "except ValueError" in targets
+    assert "except StopAsyncIteration" not in targets
+
+
+def test_raising_aexit_can_replace_a_loop_failure_with_stop_async_iteration():
+    cfg = build(_async_guard("True", check="check(); ") + """
+async def subject(stream):
+    try:
+        async with Guard():
+            async for item in stream:
+                seen = 1
+    except StopAsyncIteration:
+        stopped = 1
+""")
+    assert "except StopAsyncIteration" in _label_targets(cfg, "async_iteration")
+
+
+def test_later_async_item_entry_is_protected_once_by_an_earlier_manager():
+    cfg = build(_async_guard("True", check="check(); ") + """
+async def subject(other):
+    async with Guard(), other:
+        raise ValueError()
+    after = 1
+""")
+    later_entry = next(b for b in cfg.nodes.values() if b.label == "async with other")
+    entry_labels = [
+        e.label for e in cfg.edges
+        if e.source == later_entry.block_id and "context_entry" in (e.label or "")
+    ]
+    assert entry_labels == ["implicit async_context_entry (candidate) -> unhandled -> cleanup"]
+    after = next(b for b in cfg.nodes.values() if "after = 1" in b.statement_snippets())
+    assert not after.is_unreachable
