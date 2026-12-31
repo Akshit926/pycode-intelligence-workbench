@@ -132,3 +132,59 @@ def test_iterator_is_never_executed(monkeypatch):
     monkeypatch.setattr(builtins, "eval", forbidden)
     monkeypatch.setattr(builtins, "exec", forbidden)
     assert ComplexityAnalyzer().analyze(tree).loops[0]["iteration_bound"] == 3
+
+@pytest.mark.parametrize("method", ["__init__", "__iter__", "__next__"])
+def test_executable_method_defaults_are_unresolved(method):
+    source = COUNTER.replace(
+        f"def {method}(self",
+        f"def {method}(self, unused=callback()",
+    )
+
+    source = "def callback():\n    return 3\n\n" + source
+
+    result = consume(source, "Counter()")
+
+    assert result.loops[0]["bound_status"] == "unresolved"
+
+def test_executable_method_annotations_are_unresolved():
+    source = COUNTER.replace(
+        "def __iter__(self):",
+        "def __iter__(self: callback()):",
+    )
+
+    source = "def callback():\n    return object\n\n" + source
+
+    result = consume(source, "Counter()")
+
+    assert result.loops[0]["bound_status"] == "unresolved"
+
+def test_stored_iterator_instance_is_unresolved():
+    result = analyze(
+        f"""
+        {COUNTER}
+
+        def f():
+            original = Counter()
+            for item in original:
+                pass
+        """
+    )
+
+    assert result.loops[0]["bound_status"] == "unresolved"
+
+def test_chained_iterator_aliases_are_unresolved():
+    result = analyze(
+        f"""
+        {COUNTER}
+
+        def f():
+            original = Counter()
+            first_alias = original
+            second_alias = first_alias
+
+            for item in second_alias:
+                pass
+        """
+    )
+
+    assert result.loops[0]["bound_status"] == "unresolved"

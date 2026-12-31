@@ -51,9 +51,59 @@ def _literal(node: ast.AST) -> bool:
     )
 
 
-def _plain_signature(fn: ast.FunctionDef) -> bool:
+def _plain_signature(
+    fn: ast.FunctionDef,
+    *,
+    eager_annotations: bool,
+    allow_literal_defaults: bool = False,
+) -> bool:
+    """Accept only simple method signatures without executable expressions."""
     args = fn.args
-    return bool(args.args) and not (args.posonlyargs or args.kwonlyargs or args.vararg or args.kwarg)
+
+    if not args.args or (
+        args.posonlyargs
+        or args.kwonlyargs
+        or args.vararg
+        or args.kwarg
+    ):
+        return False
+
+    defaults = list(args.defaults) + [
+        default for default in args.kw_defaults if default is not None
+    ]
+
+    if defaults:
+        if not allow_literal_defaults:
+            return False
+        if not all(_literal(default) for default in defaults):
+            return False
+
+    # Without postponed annotations, annotations execute when the method
+    # is defined. Reject them rather than assuming they are harmless.
+    if eager_annotations:
+        annotations = [
+            arg.annotation
+            for arg in (
+                args.posonlyargs
+                + args.args
+                + args.kwonlyargs
+            )
+            if arg.annotation is not None
+        ]
+
+        if args.vararg and args.vararg.annotation:
+            annotations.append(args.vararg.annotation)
+
+        if args.kwarg and args.kwarg.annotation:
+            annotations.append(args.kwarg.annotation)
+
+        if fn.returns is not None:
+            annotations.append(fn.returns)
+
+        if annotations:
+            return False
+
+    return True
 
 
 def _is_candidate(info: ClassInfo) -> bool:
@@ -102,7 +152,13 @@ class IteratorRecognizer:
             ):
                 continue
             if (not isinstance(stmt, ast.FunctionDef) or stmt.name not in _PROTOCOL
-                    or stmt.name in methods or stmt.decorator_list or not _plain_signature(stmt)):
+                    or stmt.name in methods
+                    or stmt.decorator_list
+                    or not _plain_signature(
+                        stmt,
+                        eager_annotations=self.index.eager_annotations,
+                        allow_literal_defaults=stmt.name == "__init__",
+                    )):
                 return None
             methods[stmt.name] = stmt
         return methods if len(methods) == len(_PROTOCOL) else None
@@ -240,20 +296,70 @@ class IteratorRecognizer:
                 return infos[0]
         return None
 
+    def _stored_iterator_alias(
+    self,
+    caller_id: str,
+    source_name: str,
+) -> bool:
+        """Detect stored iterator instances, including simple assignment aliases."""
+        caller = self.index.functions[caller_id]
+
+        statements = list(getattr(caller.node, "body", []))
+
+        if caller_id != "<module>" and self.index.module_func is not None:
+            statements += self.index.module_func.node.body
+
+        bindings: Dict[str, List[ast.expr]] = {}
+
+        for node in iter_scope_nodes(statements):
+            if isinstance(node, ast.Assign):
+                targets = node.targets
+                value = node.value
+
+            elif isinstance(node, ast.AnnAssign):
+                targets = [node.target]
+                value = node.value
+
+            elif isinstance(node, ast.NamedExpr):
+                targets = [node.target]
+                value = node.value
+
+            else:
+                continue
+
+            if value is None:
+                continue
+
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    bindings.setdefault(target.id, []).append(value)
+
+        def reaches_constructor(name: str, visited: set) -> bool:
+            if name in visited:
+                return False
+
+            visited = visited | {name}
+
+            for value in bindings.get(name, []):
+                if self._construction(value) is not None:
+                    return True
+
+                if isinstance(value, ast.Name):
+                    if reaches_constructor(value.id, visited):
+                        return True
+
+            return False
+
+        return reaches_constructor(source_name, set())
+
     def bound(self, caller_id: str, source: ast.expr) -> Optional[IteratorBound]:
         """None means the source is not a local custom iterator."""
         caller = self.index.functions[caller_id]
         if isinstance(source, ast.Name):
-            # A stored instance may have been mutated, aliased or consumed.
-            statements = list(getattr(caller.node, "body", []))
-            if caller_id != "<module>":
-                statements += self.index.module_func.node.body
-            for node in iter_scope_nodes(statements):
-                if (isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr))
-                        and self._construction(node.value) is not None
-                        and any(isinstance(t, ast.Name) and t.id == source.id
-                                for t in (node.targets if isinstance(node, ast.Assign) else [node.target]))):
-                    return _unresolved("A stored iterator instance has no proven state at loop entry.")
+            if self._stored_iterator_alias(caller_id, source.id):
+                return _unresolved(
+                "A stored iterator instance or alias has no proven state at loop entry."
+            )
             return None
 
         info = self._construction(source)
