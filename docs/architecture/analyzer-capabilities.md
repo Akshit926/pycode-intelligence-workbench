@@ -326,6 +326,35 @@ Counts apply per entry into a loop, assuming normal execution and stable binding
 
 Source and verification for #201 are in `backend/app/analyzers/{generator_delegation,call_graph,loop_analyzer,cost_composer,cost_evidence,operation_analyzer,complexity_analyzer}.py` and `backend/tests/test_async_iteration_bounds.py`, developed against base `12a67818b8365374747d08b651140c66c6e22954`.
 
+### 5.4 Local iterator state machines
+
+A synchronous `for` statement that directly constructs a local iterator class can receive a fixed bound. No instance is constructed or advanced.
+
+Class: defined once at module level, with no decorators, keywords or bases other than `object`. It contains exactly `__init__`, `__iter__` and `__next__` (plus a docstring or `pass`). The class name is used only for construction.
+
+```text
+__init__ : (self.field = INT | LITERAL_SEQUENCE | parameter)*
+__iter__ : return self
+__next__ : if self.i OP LIMIT: raise StopIteration
+           [value = self.i | self.items[self.i]]
+           self.i (+= | -=) INT
+           return value | self.i | SCALAR_LITERAL
+```
+
+Constructor arguments and defaults must be integer literals or list/tuple literals of scalars.
+
+| Form | `LIMIT` | Allowed `OP` |
+|---|---|---|
+| Counter, positive step | `INT` or `self.field` | `>=`, `>`, `==` |
+| Counter, negative step | `INT` or `self.field` | `<=`, `<`, `==` |
+| Sequence, positive step, start >= 0 | `len(self.items)` | `>=`, `==` |
+
+`==` is accepted only when the steps land exactly on the limit. The sequence form requires the `value = self.items[self.i]` statement.
+
+The loop entry carries `bound_status` (`exact`, `bounded` when the consumer may `break`, `return` or `raise`, or `unresolved`), `iteration_bound`, `bound_provenance` and `bound_limitations`. A fixed bound is an $O(1)$ multiplier. A local class with `__iter__`, `__next__` or a base class that fails these rules is `Unknown`, as is a stored instance (`it = Counter()`).
+
+Not covered: comprehensions and built-in consumers such as `list(it)`, imported classes, parameters that receive an iterator, nested classes and separate iterable/iterator class pairs. Source: `backend/app/analyzers/iterator_state.py`. Tests: `backend/tests/test_iterator_state_bounds.py`.
+
 ---
 
 ## 6. Recursion Analysis and Recurrence Solving
