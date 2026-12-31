@@ -469,6 +469,8 @@ would be confused with a string size, the total stays partial.
 See [CPython's Unicode implementation](https://github.com/python/cpython/blob/3.13/Objects/unicodeobject.c)
 for width conversions and allocation details.
 
+**Membership outside loops (issue #345).** A single `x in seq` or `x not in seq` at function scope costs $O(n)$ time when `seq` is proven to be a built-in `list` or `tuple` (literal, constructor, agreeing assignment or annotation). Sets and dicts stay $O(1)$. A literal of constants such as `x in (1, 2, 3)` stays $O(1)$. Inside a loop the existing linear-search-in-loop rule still applies, and membership inside a lambda or comprehension is left to the rules that already handle those.
+
 Literals and agreeing local bindings supply receiver evidence. An unshadowed
 built-in annotation is a conditional contract, not a runtime guarantee; a
 source class with an unproven or non-`object` base prevents using such an

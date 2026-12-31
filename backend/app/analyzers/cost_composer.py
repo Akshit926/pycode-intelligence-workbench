@@ -938,6 +938,10 @@ class CostComposer:
             builtin_class = ComplexityClass.dominant_of(builtin_class, ComplexityClass.linearithmic())
             cost.detected_patterns.append("Sorting operation (O(n log n))")
 
+        if op_report.has_linear_search:
+            builtin_class = ComplexityClass.dominant_of(builtin_class, ComplexityClass.linear())
+            cost.detected_patterns.append("Membership test on a list or tuple (O(n))")
+
         if op_report.has_linear_search_in_loop or op_report.has_slice_in_loop or op_report.has_copy_in_loop or op_report.has_quadratic_insert:
             builtin_class = ComplexityClass.dominant_of(builtin_class, ComplexityClass.linear())
 
